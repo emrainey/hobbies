@@ -1,3 +1,9 @@
+// Register file: the scratch (word) file and the evaluation (byte) file.
+//
+// Both are synchronous-write, combinational-read files with a two-port write
+// control, a two-port read control, and a selective clear mask. A write in the
+// same cycle as a clear wins. They stay separate modules because their element
+// widths and indices differ; `processor.sv` wires them to the datapath.
 import isa::*;
 
 module evaluation_file(

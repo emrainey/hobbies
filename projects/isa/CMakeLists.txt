@@ -33,7 +33,7 @@ verilate(isa_rtl_register_file_sim
     TOP_MODULE register_file
     SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/isa.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/register.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/regfile.sv
 )
 
 add_library(isa_rtl_evaluation_file_sim)
@@ -43,7 +43,7 @@ verilate(isa_rtl_evaluation_file_sim
     TOP_MODULE evaluation_file
     SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/isa.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/register.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/regfile.sv
 )
 
 add_library(isa_rtl_bitwise_sim)
@@ -77,6 +77,16 @@ verilate(isa_rtl_alu_sim
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/alu.sv
 )
 
+add_library(isa_rtl_csr_sim)
+
+verilate(isa_rtl_csr_sim
+    PREFIX Vcsr
+    TOP_MODULE csr
+    SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/isa.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/csr.sv
+)
+
 add_library(isa_rtl_interrupt_controller_sim)
 
 verilate(isa_rtl_interrupt_controller_sim
@@ -98,7 +108,8 @@ verilate(isa_rtl_processor_sim
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/alu.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/bitwise.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/decoder.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/register.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/regfile.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/csr.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_common.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_unary.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_binary.sv
@@ -237,6 +248,10 @@ if (BUILD_UNIT_TESTS AND Threads_FOUND AND GTest_FOUND)
         add_executable(gtest_isa_rtl_processor ${CMAKE_CURRENT_SOURCE_DIR}/test/gtest_rtl_processor.cpp)
         target_link_libraries(gtest_isa_rtl_processor PRIVATE isa_rtl_processor_sim hobbies-isa GTest::gtest GTest::gtest_main Threads::Threads)
         add_test(NAME gtest_isa_rtl_processor COMMAND gtest_isa_rtl_processor)
+
+        add_executable(gtest_isa_rtl_csr ${CMAKE_CURRENT_SOURCE_DIR}/test/gtest_rtl_csr.cpp)
+        target_link_libraries(gtest_isa_rtl_csr PRIVATE isa_rtl_csr_sim hobbies-isa GTest::gtest GTest::gtest_main Threads::Threads)
+        add_test(NAME gtest_isa_rtl_csr COMMAND gtest_isa_rtl_csr)
 
         add_executable(gtest_isa_rtl_interrupt_controller ${CMAKE_CURRENT_SOURCE_DIR}/test/gtest_rtl_interrupt_controller.cpp)
         target_link_libraries(gtest_isa_rtl_interrupt_controller PRIVATE isa_rtl_interrupt_controller_sim hobbies-isa GTest::gtest GTest::gtest_main Threads::Threads)

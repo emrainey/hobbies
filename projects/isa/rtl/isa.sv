@@ -34,6 +34,9 @@ typedef struct packed {
     logic                   exception;
 } mode_t;
 
+// Mode at reset: Exception=0, Privileged=0, NonPrivileged=1 (isa::Mode's default).
+localparam mode_t MODE_RESET = '{nonprivileged: 1'b1, default: '0};
+
 typedef logic [SCRATCH_INDEX_W-1:0] scratch_index_t;
 typedef logic [EVAL_INDEX_W-1:0]    evaluation_index_t;
 

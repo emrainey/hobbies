@@ -2,7 +2,8 @@
 // instructions, bitwise operations, and variable-latency LOAD.
 //
 // Fetch, decode (operand read) and commit are separate states. Scratch and
-// evaluation state live in the register_file/evaluation_file submodules.
+// evaluation state live in the register_file/evaluation_file submodules
+// (`regfile.sv`), and special registers live in `csr.sv`.
 //
 // Fetch, decode and commit are serialized. Bus requests use a decoupled
 // request/response handshake: request fields remain stable until accepted, and the
@@ -63,8 +64,9 @@ module processor
     input  logic unmaskable_irq,
     input  logic deferred_irq,
 
-    // Special registers, exposed for the lockstep harness (scratch and evaluation
-    // live in `u_scratch`/`u_evaluation` and are read hierarchically)
+    // Special registers (SPECIAL_*), owned by u_special and exposed for the lockstep
+    // harness (scratch and evaluation live in `u_scratch`/`u_evaluation` and are
+    // read hierarchically)
     output word_t      special[SPECIAL_COUNT],
 
     // Commit handshake
@@ -84,12 +86,9 @@ module processor
     // Special-register word indices (SPECIAL_*) come from the generated isa package,
     // which the C++ model binds to its own field offsets with static_asserts.
 
-    // Mode register layout (mode_t) comes from the generated isa package; packed
-    // structs list the most significant field first, the reverse of the C++
-    // bitfield order (isa::Mode allocates from bit 0).
-
-    // Mode at reset: Exception=0, Privileged=0, NonPrivileged=1 (isa::Mode's default).
-    localparam mode_t MODE_RESET = '{nonprivileged: 1'b1, default: '0};
+    // Mode register layout (mode_t) and MODE_RESET come from the generated isa
+    // package; packed structs list the most significant field first, the reverse
+    // of the C++ bitfield order (isa::Mode allocates from bit 0).
 
     // Vector-table word offsets (BOOT_*) come from the isa package.
 
@@ -451,6 +450,17 @@ module processor
         .clock(clk), .reset(reset), .clear_mask(e_clear),
         .write_control(e_write_control), .write_index(e_write_index), .write_data(e_write_data),
         .read_control(e_read_control), .read_index(e_read_index), .read_data(e_read_data)
+    );
+
+    // Control and status registers (SPECIAL_*): storage and reset live in u_special,
+    // driven from the combinational next-state vector below.
+    word_t special_next[SPECIAL_COUNT];
+
+    csr u_special (
+        .clk  (clk),
+        .reset(reset),
+        .next (special_next),
+        .value(special)
     );
 
     // Bitwise operations: the one-source forms (bitwise1) carry a shift or bit index,
@@ -1061,6 +1071,170 @@ module processor
         end
     end
 
+    // Next-state logic for the special registers stored in u_special.
+    always_comb begin
+        for (int i = 0; i < SPECIAL_COUNT; i++) begin
+            special_next[i] = special[i];
+        end
+
+        // Latch external interrupt rising edges (edge detect lives in u_interrupts).
+        special_next[SPECIAL_EXTERNAL_PENDING] = special[SPECIAL_EXTERNAL_PENDING] | external_pending_set;
+
+        case (state)
+            S_BOOT_RESPONSE: begin
+                if (mem_rsp_valid && mem_rsp_ready && !mem_rsp_fault) begin
+                    // A faulting read leaves the field at its reset value, mirroring Reset().
+                    case (boot_index)
+                        BOOT_STACK_INITIAL: begin
+                            special_next[SPECIAL_STACK_LIMIT]   = mem_rsp_data;
+                            special_next[SPECIAL_STACK_CURRENT] = mem_rsp_data;
+                        end
+                        BOOT_STACK_BOUNDARY: begin
+                            special_next[SPECIAL_STACK_BASE] = mem_rsp_data;
+                        end
+                        BOOT_EXC_STACK_INITIAL: begin
+                            special_next[SPECIAL_EXCEPTION_STACK_LIMIT]   = mem_rsp_data;
+                            special_next[SPECIAL_EXCEPTION_STACK_CURRENT] = mem_rsp_data;
+                        end
+                        BOOT_EXC_STACK_BOUNDARY: begin
+                            special_next[SPECIAL_EXCEPTION_STACK_BASE] = mem_rsp_data;
+                        end
+                        default: begin
+                            special_next[SPECIAL_PROGRAM_ADDRESS] = mem_rsp_data;
+                            special_next[SPECIAL_RETURN_ADDRESS]  = mem_rsp_data;
+                        end
+                    endcase
+                end
+            end
+
+            S_COMMIT: begin
+                if (commit_valid && (decoded_op == OP_LOAD || decoded_op == OP_SAVE || decoded_op == OP_SWAP)) begin
+                    // Bus transaction starts; special registers commit on response.
+                end else if (commit_valid && decoded_op == OP_BACK && view.back.zero) begin
+                    special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_RETURN_ADDRESS];
+                end else if (commit_valid && (decoded_op == OP_PUSH || decoded_op == OP_PULL) &&
+                             push_pull_bounds_ok && (push_pull_count != 0)) begin
+                    // Multi-word transfer; stack pointer and counter commit on the final response.
+                end else if (commit_valid && decoded_op == OP_CALL && cond_pass) begin
+                    special_next[SPECIAL_RETURN_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                end else begin
+                    if (!fetch_fault && decoded_valid && supported_op) begin
+                        if (decoded_op == OP_LEAP) begin
+                            if (leap_is_immediate) begin
+                                if (view.leap_immediate.save)
+                                    special_next[SPECIAL_RETURN_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                                special_next[SPECIAL_PROGRAM_ADDRESS] = leap_imm_target;
+                            end else if (cond_pass) begin
+                                if (view.leap.save)
+                                    special_next[SPECIAL_RETURN_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                                if (!leap_overflow)
+                                    special_next[SPECIAL_PROGRAM_ADDRESS] = leap_target;
+                            end
+                        end
+                        if (decoded_op == OP_BACK && !view.back.zero) begin
+                            special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_RETURN_ADDRESS];
+                        end
+                        if (decoded_op == OP_GROW || decoded_op == OP_FALL) begin
+                            if (cond_pass && !stack_fault_this) begin
+                                if (decoded_op == OP_GROW)
+                                    special_next[SPECIAL_STACK_CURRENT] = special[SPECIAL_STACK_CURRENT] - (32'(view.frame.imm) << 2);
+                                else
+                                    special_next[SPECIAL_STACK_CURRENT] = special[SPECIAL_STACK_CURRENT] + (32'(view.frame.imm) << 2);
+                            end
+                        end
+                        if (decoded_op == OP_TRIP && cond_pass && !mode_t'(special[SPECIAL_MODE]).nonprivileged) begin
+                            special_next[SPECIAL_NUMERAL] = (special[SPECIAL_NUMERAL] & 32'h0000FFFF) |
+                                                            (32'(view.trip.imm) << 16);
+                        end
+                    end
+
+                    special_next[SPECIAL_PERFORMANCE_COUNTER] = special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
+                    special_next[SPECIAL_EXCEPTION]           = exception_next;
+                    special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
+
+                    if (exception_next != '0) begin
+                        if (external_selected) begin
+                            special_next[SPECIAL_EXTERNAL_SOURCE]  = 32'(external_source_sel);
+                            special_next[SPECIAL_EXTERNAL_PENDING] =
+                                special[SPECIAL_EXTERNAL_PENDING] & ~(32'd1 << external_source_sel);
+                        end
+                    end else if (!control_transferred) begin
+                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                    end
+                end
+            end
+
+            S_LOAD_RESPONSE,
+            S_SAVE_RESPONSE,
+            S_SWAP_WRITE_RESPONSE: begin
+                if (mem_rsp_valid && mem_rsp_ready) begin
+                    special_next[SPECIAL_PERFORMANCE_COUNTER] = special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
+                    special_next[SPECIAL_EXCEPTION]           = exception_next;
+                    special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
+                    if (exception_next == '0) begin
+                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                    end
+                end
+            end
+
+            S_SWAP_READ_RESPONSE: begin
+                if (mem_rsp_valid && mem_rsp_ready && mem_rsp_fault) begin
+                    special_next[SPECIAL_PERFORMANCE_COUNTER] = special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
+                    special_next[SPECIAL_EXCEPTION]           = exception_next;
+                    special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
+                    if (exception_next == '0) begin
+                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                    end
+                end
+            end
+
+            S_BACK_RESPONSE: begin
+                if (mem_rsp_valid && mem_rsp_ready) begin
+                    special_next[SPECIAL_PERFORMANCE_COUNTER] = special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
+                    special_next[SPECIAL_EXCEPTION]           = exception_next;
+                    special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
+                    if (exception_next == '0) begin
+                        special_next[SPECIAL_RETURN_ADDRESS] = mem_rsp_data;
+                    end
+                end
+            end
+
+            S_PUSH_PULL_RESPONSE: begin
+                if (mem_rsp_valid && mem_rsp_ready &&
+                    (next_set_bit(push_pull_mask, int'(push_pull_index)) >= 16)) begin
+                    special_next[SPECIAL_STACK_CURRENT]       = push_pull_end;
+                    special_next[SPECIAL_PERFORMANCE_COUNTER] = special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
+                    special_next[SPECIAL_EXCEPTION]           = exception_next;
+                    special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
+                    if (exception_next == '0) begin
+                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                    end
+                end
+            end
+
+            S_CALL_RESPONSE: begin
+                if (mem_rsp_valid && mem_rsp_ready) begin
+                    special_next[SPECIAL_PERFORMANCE_COUNTER] = special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
+                    special_next[SPECIAL_EXCEPTION]           = exception_next;
+                    special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
+                    if (exception_next == '0) begin
+                        special_next[SPECIAL_NUMERAL]         = (special[SPECIAL_NUMERAL] & 32'hFFFF0000) |
+                                                                32'(view.frame.imm);
+                        special_next[SPECIAL_PROGRAM_ADDRESS] = mem_rsp_data;
+                    end
+                end
+            end
+
+            S_VECTOR_RESPONSE: begin
+                if (mem_rsp_valid && mem_rsp_ready && !mem_rsp_fault && (external_fetch_state != 2'd1)) begin
+                    special_next[SPECIAL_PROGRAM_ADDRESS] = mem_rsp_data;
+                end
+            end
+
+            default: ;
+        endcase
+    end
+
     always_ff @(posedge clk) begin
         retire      <= 1'b0;
         unsupported <= 1'b0;
@@ -1088,15 +1262,7 @@ module processor
             swap_address_reg <= '0;
             swap_wdata_reg   <= '0;
             swap_read_data_reg <= '0;
-            for (int i = 0; i < SPECIAL_COUNT; i++) begin
-                special[i] <= '0;
-            end
-            special[SPECIAL_VECTOR_TABLE_ADDRESS] <= DEFAULT_VECTOR_TABLE_ADDRESS;
-            special[SPECIAL_MODE] <= MODE_RESET;
-            special[SPECIAL_EXCEPTION_MASK] <= 32'hFFFFFFFF;
         end else begin
-            // Latch external interrupt rising edges (edge detect lives in u_interrupts).
-            special[SPECIAL_EXTERNAL_PENDING] <= special[SPECIAL_EXTERNAL_PENDING] | external_pending_set;
             case (state)
                 S_BOOT_REQUEST: begin
                     if (mem_req_ready) begin
@@ -1106,30 +1272,6 @@ module processor
 
                 S_BOOT_RESPONSE: begin
                     if (mem_rsp_valid && mem_rsp_ready) begin
-                        // A faulting read leaves the field at its reset value, mirroring Reset().
-                        if (!mem_rsp_fault) begin
-                            case (boot_index)
-                                BOOT_STACK_INITIAL: begin
-                                    special[SPECIAL_STACK_LIMIT]   <= mem_rsp_data;
-                                    special[SPECIAL_STACK_CURRENT] <= mem_rsp_data;
-                                end
-                                BOOT_STACK_BOUNDARY: begin
-                                    special[SPECIAL_STACK_BASE] <= mem_rsp_data;
-                                end
-                                BOOT_EXC_STACK_INITIAL: begin
-                                    special[SPECIAL_EXCEPTION_STACK_LIMIT]   <= mem_rsp_data;
-                                    special[SPECIAL_EXCEPTION_STACK_CURRENT] <= mem_rsp_data;
-                                end
-                                BOOT_EXC_STACK_BOUNDARY: begin
-                                    special[SPECIAL_EXCEPTION_STACK_BASE] <= mem_rsp_data;
-                                end
-                                default: begin
-                                    special[SPECIAL_PROGRAM_ADDRESS] <= mem_rsp_data;
-                                    special[SPECIAL_RETURN_ADDRESS] <= mem_rsp_data;
-                                end
-                            endcase
-                        end
-
                         if (boot_index == BOOT_RESET_HANDLER) begin
                             boot_index <= '0;
                             state      <= S_FETCH_REQUEST;
@@ -1197,7 +1339,6 @@ module processor
                             state <= decoded_op == OP_LOAD ? S_LOAD_RESPONSE : S_SAVE_RESPONSE;
                         end
                     end else if (commit_valid && decoded_op == OP_BACK && view.back.zero) begin
-                        special[SPECIAL_PROGRAM_ADDRESS] <= special[SPECIAL_RETURN_ADDRESS];
                         if (mem_req_ready) begin
                             state <= S_BACK_RESPONSE;
                         end else begin
@@ -1214,7 +1355,6 @@ module processor
                         push_pull_bus_fault <= 1'b0;
                         state               <= S_PUSH_PULL_REQUEST;
                     end else if (commit_valid && decoded_op == OP_CALL && cond_pass) begin
-                        special[SPECIAL_RETURN_ADDRESS] <= special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
                         if (mem_req_ready) begin
                             state <= S_CALL_RESPONSE;
                         end else begin
@@ -1228,65 +1368,26 @@ module processor
                         end else if (!decoded_valid) begin
                             // Undefined opcode: an instruction fault, handled below.
                         end else if (supported_op) begin
-                            // Register writes are driven combinationally into the files below.
+                            // Register and CSR writes are driven combinationally into their submodules.
                             if (decoded_op == OP_HALT && !mode_t'(special[SPECIAL_MODE]).nonprivileged) begin
                                 halted <= 1'b1;
                                 state  <= S_HALTED;
-                            end
-                            if (decoded_op == OP_LEAP) begin
-                                if (leap_is_immediate) begin
-                                    if (view.leap_immediate.save)
-                                        special[SPECIAL_RETURN_ADDRESS] <= special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
-                                    special[SPECIAL_PROGRAM_ADDRESS] <= leap_imm_target;
-                                end else if (cond_pass) begin
-                                    if (view.leap.save)
-                                        special[SPECIAL_RETURN_ADDRESS] <= special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
-                                    if (!leap_overflow)
-                                        special[SPECIAL_PROGRAM_ADDRESS] <= leap_target;
-                                end
-                            end
-                            if (decoded_op == OP_BACK && !view.back.zero) begin
-                                special[SPECIAL_PROGRAM_ADDRESS] <= special[SPECIAL_RETURN_ADDRESS];
-                            end
-                            if (decoded_op == OP_GROW || decoded_op == OP_FALL) begin
-                                if (cond_pass && !stack_fault_this) begin
-                                    if (decoded_op == OP_GROW)
-                                        special[SPECIAL_STACK_CURRENT] <= special[SPECIAL_STACK_CURRENT] - (32'(view.frame.imm) << 2);
-                                    else
-                                        special[SPECIAL_STACK_CURRENT] <= special[SPECIAL_STACK_CURRENT] + (32'(view.frame.imm) << 2);
-                                end
-                            end
-
-                            if (decoded_op == OP_TRIP && cond_pass && !mode_t'(special[SPECIAL_MODE]).nonprivileged) begin
-                                special[SPECIAL_NUMERAL] <= (special[SPECIAL_NUMERAL] & 32'h0000FFFF) |
-                                                             (32'(view.trip.imm) << 16);
                             end
                         end else begin
                             unsupported <= 1'b1;
                         end
 
-                        special[SPECIAL_PERFORMANCE_COUNTER] <= special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                        special[SPECIAL_EXCEPTION]           <= exception_next;
-                        special[SPECIAL_MODE]               <= (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
-
                         if (exception_next != '0) begin
                             // Any pending exception sends the next fetch through the vector table.
-                            special[SPECIAL_MODE] <= MODE_EXCEPTION; // exception + privileged
                             dbg <= '{external_pending: special[SPECIAL_EXTERNAL_PENDING],
                                      last_exception_type: 5'(exception_vector_index)};
                             if (external_selected) begin
-                                special[SPECIAL_EXTERNAL_SOURCE] <= 32'(external_source_sel);
-                                special[SPECIAL_EXTERNAL_PENDING] <=
-                                    special[SPECIAL_EXTERNAL_PENDING] & ~(32'd1 << external_source_sel);
                                 external_fetch_state <= 2'd1;
                             end else begin
                                 external_fetch_state <= 2'd0;
                             end
                             vector_index <= exception_vector_index;
                             state        <= S_VECTOR_REQUEST;
-                        end else if (!control_transferred) begin
-                            special[SPECIAL_PROGRAM_ADDRESS] <= special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
-                            retire                           <= 1'b1;
                         end else begin
                             retire <= 1'b1;
                         end
@@ -1295,32 +1396,24 @@ module processor
 
                 S_LOAD_RESPONSE: begin
                     if (mem_rsp_valid && mem_rsp_ready) begin
-                        special[SPECIAL_PERFORMANCE_COUNTER] <= special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                        special[SPECIAL_EXCEPTION]           <= exception_next;
-                        special[SPECIAL_MODE]               <= (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
                         if (exception_next != '0) begin
                             vector_index <= exception_vector_index;
                             state        <= S_VECTOR_REQUEST;
                         end else begin
-                            special[SPECIAL_PROGRAM_ADDRESS] <= special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
-                            retire                           <= 1'b1;
-                            state                            <= S_FETCH_REQUEST;
+                            retire <= 1'b1;
+                            state  <= S_FETCH_REQUEST;
                         end
                     end
                 end
 
                 S_SAVE_RESPONSE: begin
                     if (mem_rsp_valid && mem_rsp_ready) begin
-                        special[SPECIAL_PERFORMANCE_COUNTER] <= special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                        special[SPECIAL_EXCEPTION]           <= exception_next;
-                        special[SPECIAL_MODE]               <= (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
                         if (exception_next != '0) begin
                             vector_index <= exception_vector_index;
                             state        <= S_VECTOR_REQUEST;
                         end else begin
-                            special[SPECIAL_PROGRAM_ADDRESS] <= special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
-                            retire                           <= 1'b1;
-                            state                            <= S_FETCH_REQUEST;
+                            retire <= 1'b1;
+                            state  <= S_FETCH_REQUEST;
                         end
                     end
                 end
@@ -1328,16 +1421,12 @@ module processor
                 S_SWAP_READ_RESPONSE: begin
                     if (mem_rsp_valid && mem_rsp_ready) begin
                         if (mem_rsp_fault) begin
-                            special[SPECIAL_PERFORMANCE_COUNTER] <= special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                            special[SPECIAL_EXCEPTION]           <= exception_next;
-                            special[SPECIAL_MODE]               <= (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
                             if (exception_next != '0) begin
                                 vector_index <= exception_vector_index;
                                 state        <= S_VECTOR_REQUEST;
                             end else begin
-                                special[SPECIAL_PROGRAM_ADDRESS] <= special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
-                                retire                           <= 1'b1;
-                                state                            <= S_FETCH_REQUEST;
+                                retire <= 1'b1;
+                                state  <= S_FETCH_REQUEST;
                             end
                         end else begin
                             swap_read_data_reg <= mem_rsp_data;
@@ -1354,32 +1443,24 @@ module processor
 
                 S_SWAP_WRITE_RESPONSE: begin
                     if (mem_rsp_valid && mem_rsp_ready) begin
-                        special[SPECIAL_PERFORMANCE_COUNTER] <= special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                        special[SPECIAL_EXCEPTION]           <= exception_next;
-                        special[SPECIAL_MODE]               <= (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
                         if (exception_next != '0) begin
                             vector_index <= exception_vector_index;
                             state        <= S_VECTOR_REQUEST;
                         end else begin
-                            special[SPECIAL_PROGRAM_ADDRESS] <= special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
-                            retire                           <= 1'b1;
-                            state                            <= S_FETCH_REQUEST;
+                            retire <= 1'b1;
+                            state  <= S_FETCH_REQUEST;
                         end
                     end
                 end
 
                 S_BACK_RESPONSE: begin
                     if (mem_rsp_valid && mem_rsp_ready) begin
-                        special[SPECIAL_PERFORMANCE_COUNTER] <= special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                        special[SPECIAL_EXCEPTION]           <= exception_next;
-                        special[SPECIAL_MODE]               <= (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
                         if (exception_next != '0) begin
                             vector_index <= exception_vector_index;
                             state        <= S_VECTOR_REQUEST;
                         end else begin
-                            special[SPECIAL_RETURN_ADDRESS] <= mem_rsp_data;
-                            retire                          <= 1'b1;
-                            state                           <= S_FETCH_REQUEST;
+                            retire <= 1'b1;
+                            state  <= S_FETCH_REQUEST;
                         end
                     end
                 end
@@ -1398,15 +1479,10 @@ module processor
                         push_pull_address <= push_pull_address + 32'd4;
                         push_pull_index   <= 5'(next_set_bit(push_pull_mask, int'(push_pull_index)));
                         if (next_set_bit(push_pull_mask, int'(push_pull_index)) >= 16) begin
-                            special[SPECIAL_STACK_CURRENT] <= push_pull_end;
-                            special[SPECIAL_PERFORMANCE_COUNTER] <= special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                            special[SPECIAL_EXCEPTION]           <= exception_next;
-                            special[SPECIAL_MODE]               <= (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
                             if (exception_next != '0) begin
                                 vector_index <= exception_vector_index;
                                 state        <= S_VECTOR_REQUEST;
                             end else begin
-                                special[SPECIAL_PROGRAM_ADDRESS] <= special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
                                 retire <= 1'b1;
                                 state  <= S_FETCH_REQUEST;
                             end
@@ -1418,18 +1494,12 @@ module processor
 
                 S_CALL_RESPONSE: begin
                     if (mem_rsp_valid && mem_rsp_ready) begin
-                        special[SPECIAL_PERFORMANCE_COUNTER] <= special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                        special[SPECIAL_EXCEPTION]           <= exception_next;
-                        special[SPECIAL_MODE]               <= (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
                         if (exception_next != '0) begin
                             vector_index <= exception_vector_index;
                             state        <= S_VECTOR_REQUEST;
                         end else begin
-                            special[SPECIAL_NUMERAL] <= (special[SPECIAL_NUMERAL] & 32'hFFFF0000) |
-                                                         32'(view.frame.imm);
-                            special[SPECIAL_PROGRAM_ADDRESS] <= mem_rsp_data;
-                            retire                          <= 1'b1;
-                            state                           <= S_FETCH_REQUEST;
+                            retire <= 1'b1;
+                            state  <= S_FETCH_REQUEST;
                         end
                     end
                 end
@@ -1445,18 +1515,16 @@ module processor
                         // GetHandler(): the handler, or the reset handler when that read faults.
                         if (!mem_rsp_fault) begin
                             if (external_fetch_state == 2'd1) begin
-                                external_table_base <= mem_rsp_data;
+                                external_table_base  <= mem_rsp_data;
                                 external_fetch_state <= 2'd2;
-                                state <= S_VECTOR_REQUEST;
+                                state                <= S_VECTOR_REQUEST;
                             end else if (external_fetch_state == 2'd2) begin
-                                special[SPECIAL_PROGRAM_ADDRESS] <= mem_rsp_data;
-                                retire                           <= 1'b1;
-                                external_fetch_state             <= 2'd0;
-                                state                            <= halted ? S_HALTED : S_FETCH_REQUEST;
+                                retire               <= 1'b1;
+                                external_fetch_state <= 2'd0;
+                                state                <= halted ? S_HALTED : S_FETCH_REQUEST;
                             end else begin
-                                special[SPECIAL_PROGRAM_ADDRESS] <= mem_rsp_data;
-                                retire                           <= 1'b1;
-                                state                            <= halted ? S_HALTED : S_FETCH_REQUEST;
+                                retire <= 1'b1;
+                                state  <= halted ? S_HALTED : S_FETCH_REQUEST;
                             end
                         end else if (vector_index != 4'(BOOT_RESET_HANDLER)) begin
                             vector_index <= 4'(BOOT_RESET_HANDLER);

@@ -33,19 +33,19 @@ Milestone IDs refer to @ref rtl_roadmap.
 | P-004 | Caches unused on hot path | DEFERRED | M10 |
 | P-005 | Privilege not enforced | `MATCHED` | M8 |
 | P-006 | Exception mask never consulted | `MATCHED` | M8 |
-| P-007 | Interrupts not implemented | DEFERRED | M9 |
+| P-007 | Interrupts not implemented | `MATCHED` | M9 |
 | P-008 | Floating-point precision semantics | STRATEGY-CHOSEN | M11 |
-| P-009 | `Load`/`Save` special-base encoding | OPEN | M2 |
-| P-010 | `Reverse` unit selector reuses `shift` | OPEN | M5 |
+| P-009 | `Load`/`Save` special-base encoding | `MATCHED` | M2 |
+| P-010 | `Reverse` unit selector reuses `shift` | `MATCHED` | M5 |
 | P-011 | Erased word / immediate-leap decode | MATCHED | M0 |
 | P-012 | `Push`/`Pull` register ordering | `CPP-BUG` — fixed | M3 |
 | P-013 | `Move` eval-to-eval semantics | MATCHED | M1/M4 |
 | P-014 | `MoveImmediate` eval/upper selection | MATCHED | M1 |
 | P-015 | `Swap` load-then-store atomicity | MATCHED | M2 |
-| P-016 | Bitwise evaluation flags | OPEN | M5/M7 |
-| P-017 | Arithmetic `undefined` flag vs fault | OPEN (linked P-003) | M6/M8 |
-| P-018 | `Negate` size encoding | OPEN | M7 |
-| P-020 | `Trip` redirect timing | OPEN | M3/M8 |
+| P-016 | Bitwise evaluation flags | `MATCHED` | M5/M7 |
+| P-017 | Arithmetic `undefined` flag vs fault | `MATCHED` — arithmetic fault | M6/M8 |
+| P-018 | `Negate` size encoding | `MATCHED` | M7 |
+| P-020 | `Trip` redirect timing | `MATCHED` | M3/M8 |
 | P-021 | Breakpoints / persistence | DEFERRED (not planned for RTL) | — |
 | P-022 | Byte-strobed sub-word writes | `RTL-AHEAD` | M6 |
 | P-023 | `Move` shift builder truncates | `CPP-BUG` fixed | M1 |
@@ -129,6 +129,30 @@ flag bits (`cpu.hpp:67-105`) and a `GetHandler` branch each (`cpu.cpp:1331-1387`
 path exists in `Cycle()`. Note `deferred` is documented as "raised after the next instruction is
 executed", which needs a pending latch rather than an immediate redirect. C++ first (M9).
 
+**MATCHED (M9).** The C++ model already exposed `TriggerTicker`, `TriggerUnmaskable` and
+`TriggerDeferred`, and `Cycle()` applied them at the start of the next instruction. The RTL now has
+`ticker_irq`, `unmaskable_irq` and `deferred_irq` ports. Ticker and unmaskable inputs are
+rising-edge latched and consumed at `S_DECODE`, so they apply to the next instruction; deferred is
+two-stage (`deferred_request` → `deferred_pending` → fire) so it lands one instruction later, matching
+`DeferredInterruptFiresAfterNextInstruction`. Nested detection and its vector slot are now in the RTL
+too: any exception raised while `mode.exception` is set is promoted to `nested`, which sits just
+below `unmaskable` in the handler ladder.
+
+`TickerInterruptRoutesInLockstep`, `UnmaskableInterruptRoutesInLockstep`,
+`MaskedTickerInterruptIsDroppedInLockstep`, `UnmaskableInterruptIgnoresTheMaskInLockstep`,
+`DeferredInterruptFiresAfterTheNextInstructionInLockstep` and `NestedExceptionRoutesInLockstep` diff
+the whole architectural image against `Cycle()` at each step. The matching C++ unit tests are
+`MaskedTickerInterruptIsDropped` and `NestedExceptionRoutesToNestedHandler`.
+
+All of this logic now lives in `interrupt_controller.sv` (the first S2 slice): `processor.sv` only
+reports the datapath faults and wires the controller. `gtest_isa_rtl_interrupt_controller` drives the
+controller directly for the per-source timing, masking and priority rules.
+
+**Caveat, shared by both models.** `SPECIAL_EXCEPTION` is sticky: nothing clears an exception bit on
+handler entry, so executing handler code currently re-selects a handler. That is not a model
+divergence, but it is why the tests observe the first redirect only. Fixing the exception lifecycle
+belongs with the `Commit`/`Redirect` seam (S4), not with the interrupt sources.
+
 ### P-008 — Floating-point precision semantics
 
 `source/cpu.cpp:1229-1318`. FP uses the host `float` and `fenv` (`FE_INEXACT`/`FE_UNDERFLOW`), and
@@ -152,11 +176,23 @@ the unit is synthesizable SystemVerilog in `rtl/` (candidate split point for S2)
 reused as a selector: `base==4` → stack current, `base==0` → program address, anything else →
 `instruction_fault`. Mirror exactly, including the fault case.
 
+**MATCHED (M2).** `rtl/processor.sv` computes the same two special bases and folds an invalid selector
+into `memory_encoding_valid`, which clears `commit_valid` before a request is issued, so the invalid
+case faults without touching memory. `RtlProcessorTest.LoadCanUseStackAndProgramAddressBases` covers
+the two valid selectors, and
+`LoadWithAnInvalidSpecialBaseFaultsBeforeIssuingMemoryRequest` /
+`SaveWithAnInvalidSpecialBaseFaultsBeforeIssuingMemoryRequest` pin the fault case, including that no
+data request is issued and the destination memory is unchanged.
+
 ### P-010 — `Reverse` unit selector reuses `shift`
 
 `source/cpu.cpp:792-806`. For `Reverse`, the `shift` field is reinterpreted as a unit selector
 (`0`=byte, `1`=half, `2`=word); a value `> 2` sets `instruction_fault`. The RTL decode must apply the
 same reinterpretation per-opcode.
+
+**MATCHED (M5).** `rtl/processor.sv` maps `shift` to the unit width (`8 << shift`) in the bitwise unit
+and raises `blu_fault` when `shift > 2`. `RtlProcessorTest.OneSourceBitwiseOperationsMatchTheFastModel`
+runs all three unit widths, and `ReverseWiderThanAWordWritesNothingAndIsFlagged` pins the fault.
 
 ### P-011 — Erased word / immediate-leap decode
 
@@ -209,11 +245,24 @@ on a fault.
 `source/cpu.cpp:280-288` (`BitwiseEvaluation`): `positive` is set when the MSB is clear, `zero` when
 the result is zero; overflow/undefined are not set. Shared by `bitwise1`, `bitwise2` and `extend`.
 
+**MATCHED (M5/M7).** `rtl/bitwise.sv` derives the same three flags, and `processor.sv` writes only the
+selected evaluation register when `cond` is set. `OneSourceBitwiseOperationsMatchTheFastModel` and
+`TwoSourceBitwiseOperationsMatchTheFastModel` diff every evaluation register after each step,
+including the zero and negative cases; `NegateAndExtendMatchTheFastModel` covers `extend`.
+
 ### P-017 — Arithmetic `undefined` flag vs fault
 
 `include/isa/types.hpp:234-251` defines `ArithmeticEvaluation.undefined` for divide-by-zero, but
 `Cycle()` routes divide-by-zero to a fault instead of writing an evaluation (linked to P-003).
 Decide together whether the flag, the fault, or both apply.
+
+**MATCHED (M6/M8).** The decision is **fault only**: divide/modulo by zero raise `arithmetic_fault`
+(P-003) and the instruction writes nothing, including no evaluation register. A fault is consumed and
+redirects, so there is no architectural point at which the `undefined` bit could be observed; the C++
+model still carries the bit internally from `operations::Division`/`Modulo` but never commits it.
+`rtl/processor.sv` gates `commit_valid` on `!alu_fault`, and the lockstep
+`DivideByZeroFaultsInLockstep` / `ModuloByZeroFaultsInLockstep` tests diff the whole evaluation file,
+so a future change that writes the flag on the fault path is caught.
 
 ### P-018 — `Negate` size encoding
 
@@ -221,11 +270,22 @@ Decide together whether the flag, the fault, or both apply.
 implemented as `Subtraction(0, src)` per width; the evaluation is written only when `cond` and no
 instruction fault occurred.
 
+**MATCHED (M7).** `rtl/processor.sv` routes `negate` through the ALU with signed operands and the same
+`Subtraction(0, src)` shape, and writes the evaluation only when `cond` and the size is valid.
+`NegateAndExtendMatchTheFastModel` diffs sizes byte/half/word with and without `cond`;
+`NegateWithAnInvalidSizeFaultsInLockstep` pins the fault-and-no-write case.
+
 ### P-020 — `Trip` redirect timing
 
 `source/cpu.cpp:676-694` sets `numeral.trip` and the `tripped` flag (and optionally the debug
 breakpoint) but does not redirect inline; the redirect happens in the `Cycle()` tail via
 `GetHandler()` (`:1312-1313`). The RTL FSM must place the redirect at the same commit point.
+
+**MATCHED (M3/M8).** `rtl/processor.sv` latches the numbered trip and `exception.tripped` in
+`S_COMMIT`, selects the trip vector in the same combinational `GetHandler` ladder, and redirects at
+the commit edge. `PrivilegedTripRedirectsToTheTripHandlerInLockstep` runs a privileged trip and diffs
+the program address, exception word and numeral against `Cycle()`.
+`PrivilegedTripInNonprivilegedModeFaultsInLockstep` covers the privilege-fault priority instead.
 
 ### P-021 — Breakpoints / persistence
 
@@ -324,6 +384,13 @@ settles the immediate-scaling conflict recorded while the demo program was being
 
 ## Open questions
 
-* P-003/P-017: whether divide-by-zero is an instruction fault, an arithmetic fault, an evaluation
-  bit, or some combination.
-* P-007: whether `deferred` needs an explicit pending latch in the architectural state.
+* Exception lifecycle: both models keep `SPECIAL_EXCEPTION` set after a redirect, so handler code
+  re-enters a handler. This is not a divergence, but S4 (`Commit`/`Redirect`) should decide when the
+  exception word and `mode.exception` are cleared.
+* External combined with ticker/deferred in the same instruction: the commit stage sets the external
+  fetch state whenever `EXCEPTION_EXTERNAL` is set, even if a higher-priority internal source also
+  fires. This preserves the pre-extraction RTL behaviour, but it does not follow `GetHandler()`'s
+  ordering; S4 should decide the intended precedence.
+* `safe` has a `VectorTable` slot in C++ but no RTL trigger, and the slot index (16) does not fit the
+  4-bit `vector_index`; neither model sets the bit today. `system_call` now has a ladder entry because
+  its slot fits, but it likewise has no trigger.

@@ -20,6 +20,15 @@ typedef logic [(WORD_SIZE/1)-1:0] word_t;
 typedef logic [(WORD_SIZE*2)-1:0] long_t;
 typedef logic [ADDRESS_SIZE-1:0]  address_t;
 
+// Mode register layout (isa::Mode). Packed structs list the most significant
+// field first, the reverse of the C++ bitfield order.
+typedef struct packed {
+    logic [WORD_SIZE-3-1:0] reserved;
+    logic                   nonprivileged;
+    logic                   privileged;
+    logic                   exception;
+} mode_t;
+
 typedef logic [SCRATCH_INDEX_W-1:0] scratch_index_t;
 typedef logic [EVAL_INDEX_W-1:0]    evaluation_index_t;
 
@@ -38,16 +47,39 @@ localparam logic [2:0] BOOT_STACK_BOUNDARY = 3'd1;
 localparam logic [2:0] BOOT_EXC_STACK_INITIAL = 3'd2;
 localparam logic [2:0] BOOT_EXC_STACK_BOUNDARY = 3'd3;
 localparam logic [2:0] BOOT_RESET_HANDLER = 3'd4;
-// The handler the instruction-fault exception vectors through (VectorTable::instruction_fault_handler).
+
+// Word offsets of the handler entries in isa::VectorTable.
+localparam logic [3:0] VECTOR_UNMASKABLE_HANDLER = 4'd5;
+localparam logic [3:0] VECTOR_NESTED_HANDLER = 4'd6;
+localparam logic [3:0] VECTOR_BUS_FAULT_HANDLER = 4'd7;
 localparam logic [3:0] VECTOR_INSTRUCTION_FAULT_HANDLER = 4'd8;
+localparam logic [3:0] VECTOR_ARITHMETIC_FAULT_HANDLER = 4'd9;
+localparam logic [3:0] VECTOR_STACK_FAULT_HANDLER = 4'd10;
+localparam logic [3:0] VECTOR_TRIPPED_HANDLER = 4'd11;
+localparam logic [3:0] VECTOR_SYSTEM_CALL_HANDLER = 4'd12;
+localparam logic [3:0] VECTOR_DEFERRED_HANDLER = 4'd13;
+localparam logic [3:0] VECTOR_TICKER_HANDLER = 4'd14;
+localparam logic [3:0] VECTOR_PRIVILEGE_HANDLER = 4'd15;
+localparam logic [4:0] VECTOR_SAFE_HANDLER = 5'd16;
+localparam logic [4:0] VECTOR_EXTERNAL_HANDLER_TABLE = 5'd17;
 
 // Bits of SPECIAL_EXCEPTION (isa::Exception, LSB first: reset, unmaskable, nested,
-// bus_fault, instruction_fault, arithmetic_fault, stack_fault).
+// bus_fault, instruction_fault, arithmetic_fault, stack_fault, tripped, system_call,
+// deferred, ticker, privilege_fault, safe, external).
+localparam int EXCEPTION_RESET = 0;
+localparam int EXCEPTION_UNMASKABLE = 1;
+localparam int EXCEPTION_NESTED = 2;
 localparam int EXCEPTION_BUS_FAULT = 3;
 localparam int EXCEPTION_INSTRUCTION_FAULT = 4;
 localparam int EXCEPTION_ARITHMETIC_FAULT = 5;
 localparam int EXCEPTION_STACK_FAULT = 6;
 localparam int EXCEPTION_TRIPPED = 7;
+localparam int EXCEPTION_SYSTEM_CALL = 8;
+localparam int EXCEPTION_DEFERRED = 9;
+localparam int EXCEPTION_TICKER = 10;
+localparam int EXCEPTION_PRIVILEGE_FAULT = 11;
+localparam int EXCEPTION_SAFE = 12;
+localparam int EXCEPTION_EXTERNAL = 13;
 
 // === Special register indices ===
 // The word index of each special register, in isa::Special order. The C++ model

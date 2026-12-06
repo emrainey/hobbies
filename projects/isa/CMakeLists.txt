@@ -77,6 +77,16 @@ verilate(isa_rtl_alu_sim
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/alu.sv
 )
 
+add_library(isa_rtl_interrupt_controller_sim)
+
+verilate(isa_rtl_interrupt_controller_sim
+    PREFIX Vinterrupt_controller
+    TOP_MODULE interrupt_controller
+    SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/isa.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/interrupt_controller.sv
+)
+
 add_library(isa_rtl_processor_sim)
 
 verilate(isa_rtl_processor_sim
@@ -92,6 +102,7 @@ verilate(isa_rtl_processor_sim
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_common.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_unary.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_binary.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/interrupt_controller.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/processor.sv
 )
 endif()
@@ -226,6 +237,10 @@ if (BUILD_UNIT_TESTS AND Threads_FOUND AND GTest_FOUND)
         add_executable(gtest_isa_rtl_processor ${CMAKE_CURRENT_SOURCE_DIR}/test/gtest_rtl_processor.cpp)
         target_link_libraries(gtest_isa_rtl_processor PRIVATE isa_rtl_processor_sim hobbies-isa GTest::gtest GTest::gtest_main Threads::Threads)
         add_test(NAME gtest_isa_rtl_processor COMMAND gtest_isa_rtl_processor)
+
+        add_executable(gtest_isa_rtl_interrupt_controller ${CMAKE_CURRENT_SOURCE_DIR}/test/gtest_rtl_interrupt_controller.cpp)
+        target_link_libraries(gtest_isa_rtl_interrupt_controller PRIVATE isa_rtl_interrupt_controller_sim hobbies-isa GTest::gtest GTest::gtest_main Threads::Threads)
+        add_test(NAME gtest_isa_rtl_interrupt_controller COMMAND gtest_isa_rtl_interrupt_controller)
     endif()
 endif()
 

@@ -117,6 +117,29 @@ TEST_F(InstructionTest, UnmaskableInterruptRoutesToUnmaskableHandler) {
     EXPECT_TRUE(cpu.ViewSpecial().exception_.unmaskable);
 }
 
+TEST_F(InstructionTest, MaskedTickerInterruptIsDropped) {
+    cpu.GetSpecial().exception_mask_.ticker = 0;
+    cpu.TriggerTicker();
+    RunSingleInstruction(isa::instructions::Instruction{isa::instructions::NoOp{}});
+
+    EXPECT_EQ(kCodeAddress + 4U, cpu.ViewSpecial().program_address_.value);
+    EXPECT_FALSE(cpu.ViewSpecial().exception_.ticker);
+}
+
+TEST_F(InstructionTest, NestedExceptionRoutesToNestedHandler) {
+    constexpr uint32_t kNestedHandler = 0x10000248U;
+    ASSERT_TRUE(cpu.Poke(kMemoryBase + offsetof(isa::VectorTable, nested_handler), kNestedHandler));
+    cpu.GetSpecial().mode_.exception = 1;
+    cpu.GetSpecial().mode_.privileged = 1;
+    cpu.GetSpecial().mode_.nonprivileged = 0;
+    cpu.GetSpecial().exception_.bus_fault = 1;
+
+    RunSingleInstruction(isa::instructions::Instruction{isa::instructions::NoOp{}});
+
+    EXPECT_TRUE(cpu.ViewSpecial().exception_.nested);
+    EXPECT_EQ(kNestedHandler, cpu.ViewSpecial().program_address_.value);
+}
+
 TEST_F(InstructionTest, DeferredInterruptFiresAfterNextInstruction) {
     constexpr uint32_t kDeferredHandler = 0x10000260U;
     ASSERT_TRUE(cpu.Poke(kMemoryBase + offsetof(isa::VectorTable, deferred_handler), kDeferredHandler));

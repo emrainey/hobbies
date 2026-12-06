@@ -32,8 +32,8 @@ The plan below reflects these agreed decisions:
 
 | Model | Present | Missing |
 | --- | --- | --- |
-| C++ (`hobbies-isa`) | One instruction per `Processor::Cycle()`; full ISA datapath; vector-table boot in `Reset()`; direct `Peek`/`Poke` buses; breakpoints; persistence | Caches on the hot path; privilege enforcement; exception mask/mode; interrupts (ticker/deferred/external); arithmetic-fault routing |
-| SV (`isa_rtl_sim`, `isa_rtl_processor_sim`) | Generated `isa` package and combinational decoder; serialized processor FSM with reset/vector-table boot and a variable-latency request/response bus; register-file, bitwise, and integer ALU instructions; `load` byte/half/word with lanes, offset/post-increment addressing, delayed responses, and bus-fault handling; lockstep tests against C++ | `swap`, `save`, remaining control flow/stack operations, `compare`, floating point, full exception/privilege behavior, caches |
+| C++ (`hobbies-isa`) | One instruction per `Processor::Cycle()`; full ISA datapath including integer, bitwise, comparison, control flow, stack and floating point; vector-table boot in `Reset()`; exception mask/mode and privilege enforcement; nested-exception promotion; external, ticker, deferred and unmaskable interrupt triggers; breakpoints; persistence | Caches on the hot path; exception-lifecycle clear on handler entry (S4); pipeline |
+| SV (`isa_rtl_sim`, `isa_rtl_processor_sim`) | Generated `isa` package and combinational decoder; serialized processor FSM with reset/vector-table boot and a variable-latency request/response bus; register file, ALU, bitwise, memory, control-flow, stack, comparison and floating-point instructions; exception mask/mode, privilege faults, nested promotion, external-interrupt routing, ticker/unmaskable/deferred injection; `interrupt_controller.sv` owns the interrupt sources, nested promotion and handler ladder; lockstep tests against C++ | Caches; pipeline |
 
 The single source of truth already exists: `docs/instructions.json` renders `rtl/isa.sv`,
 `include/isa/operator.hpp` and `docs/instruction_formats.md` via `tools/generate_isa.py`, with a
@@ -204,6 +204,12 @@ them and keeps the shape ready for M12.
 
 M2 progress: variable-latency `load`, `save` and `swap` are implemented and covered by directed RTL tests.
 
+M9 progress: external, ticker, unmaskable and deferred injection plus nested promotion are implemented
+in both models and covered by lockstep tests. The interrupt sources, nested promotion and handler
+ladder now live in `interrupt_controller.sv` (the first S2 slice), with directed unit tests in
+`gtest_isa_rtl_interrupt_controller`. Exception-bit clearing on handler entry is still open and is
+tracked with the S4 redirect seam.
+
 ### M1 notes
 
 * **One FSM, variable-latency bus.** `S_FETCH_REQUEST` holds a request until acceptance;
@@ -238,7 +244,7 @@ the lockstep harness rather than by review.
 | ID | Refactor | Land with | Exit criterion |
 | --- | --- | --- | --- |
 | **S1** | Put the instruction path on the bus protocol that already exists: byte-strobed `Write`, a `Read` that faults on in-range-but-unmapped, and a synchronous listener adapter so `Cycle()` can call it; retire `Bus::Peek`/`Poke` from the instruction path | M2 | Both models write through the same strobed path, so sub-word `save` parity is asserted on the transaction and P-022 can move to `MATCHED` |
-| **S2** | `processor.sv` split into `regfile.sv`, `csr.sv`, `alu.sv`, `boot.sv`, `mem_stage.sv`; the top becomes control and wiring | M2/M3 | Every M0–M12 test still diffs clean |
+| **S2** | `processor.sv` split into `regfile.sv`, `csr.sv`, `alu.sv`, `boot.sv`, `mem_stage.sv`; the top becomes control and wiring. **First slice landed:** `interrupt_controller.sv` owns external pending/mask/source selection, the ticker/unmaskable/deferred latches, nested promotion and the handler ladder | M2/M3 | Every M0–M12 test still diffs clean |
 | **S3** | C++ execute seam: the `Cycle()` arms become small `Execute…(instruction, state)` functions | M3/M4 | 64 arms today, ~150 by M6; each arm unit-testable without a `Processor` |
 | **S4** | `Commit`/`Redirect` seam, replacing the tail's `control_transferred` flag and exception branch | before M8 | The fault ladder, mask/mode and interrupt sources all feed one redirect path |
 | **S5** | Caches behind the memory seam | M10 | Hits, misses and statistics match without touching ALU or control |
@@ -278,12 +284,12 @@ driven by that table would be the tooling equivalent of S3 — stop hand-maintai
 verilate(isa_rtl_sim PREFIX Vdecoder TOP_MODULE decoder
     SOURCES rtl/isa.sv rtl/decoder.sv)
 
-# processor + co-simulation target, backs gtest_isa_rtl_processor
+# processor + co-simulation target, backs gtest_isa_rtl_processor (sources abridged)
 add_library(isa_rtl_processor_sim)
 verilate(isa_rtl_processor_sim
     PREFIX Vprocessor
     TOP_MODULE processor
-    SOURCES rtl/isa.sv rtl/decoder.sv rtl/processor.sv)
+    SOURCES rtl/isa.sv rtl/decoder.sv rtl/interrupt_controller.sv rtl/processor.sv)
 
 add_executable(gtest_isa_rtl_processor test/gtest_rtl_processor.cpp)
 target_link_libraries(gtest_isa_rtl_processor

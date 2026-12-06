@@ -74,6 +74,9 @@ protected:
 
         oracle.Reset();
 
+        dut.ticker_irq = 0;
+        dut.unmaskable_irq = 0;
+        dut.deferred_irq = 0;
         dut.reset = 1;
         Clock();
         dut.reset = 0;
@@ -423,6 +426,26 @@ TEST_F(RtlProcessorTest, PrivilegedTripInNonprivilegedModeFaultsInLockstep) {
     EXPECT_EQ(kFaultHandler, dut.special[isa::special::ProgramAddress]);
 }
 
+TEST_F(RtlProcessorTest, PrivilegedTripRedirectsToTheTripHandlerInLockstep) {
+    using isa::Operand;
+    using namespace isa::instructions;
+    constexpr uint32_t kTripHandler = 0x00100300U;
+    ASSERT_TRUE(oracle.Poke(isa::Address{kFlashBase + 11U * 4U}, kTripHandler));
+
+    oracle.GetSpecial().mode_.privileged = 1;
+    oracle.GetSpecial().mode_.nonprivileged = 0;
+    dut.special[isa::special::Mode] = 2U;
+
+    std::vector<uint32_t> program;
+    program.push_back(Encode(Trip{isa::Immediate<10>{static_cast<uint32_t>(isa::ExceptionType::Tripped)}}));
+    RunProgram_Vector(program);
+
+    EXPECT_TRUE(oracle.ViewSpecial().exception_.tripped);
+    EXPECT_EQ(kTripHandler, dut.special[isa::special::ProgramAddress]);
+    EXPECT_EQ(static_cast<uint32_t>(isa::ExceptionType::Tripped), dut.special[isa::special::Numeral] >> 16)
+        << "the trip immediate selects the handler";
+}
+
 TEST_F(RtlProcessorTest, PrivilegedInstructionInNonprivilegedModeFaultsInLockstep) {
     using isa::Operand;
     using namespace isa::instructions;
@@ -460,6 +483,148 @@ TEST_F(RtlProcessorTest, ExternalInterruptRoutesInLockstep) {
 
     EXPECT_EQ(kFaultHandler, dut.special[isa::special::ProgramAddress]);
     EXPECT_EQ(0U, dut.special[isa::special::ExternalPending]);
+}
+
+TEST_F(RtlProcessorTest, TickerInterruptRoutesInLockstep) {
+    constexpr uint32_t kTickerHandler = 0x00100340U;
+    ASSERT_TRUE(oracle.Poke(isa::Address{kFlashBase + 14U * 4U}, kTickerHandler));
+
+    std::vector<uint32_t> program{0x00000000U};  // noop
+    for (uint32_t const word : program) {
+        ASSERT_TRUE(oracle.Poke(isa::Address{next_program_address}, word));
+        next_program_address += sizeof(uint32_t);
+    }
+    dut.ticker_irq = 1;
+    oracle.TriggerTicker();
+    oracle.Cycle();
+    ASSERT_TRUE(RunUntilRetire());
+    dut.ticker_irq = 0;
+
+    EXPECT_FALSE(dut.unsupported);
+    EXPECT_TRUE(oracle.ViewSpecial().exception_.ticker);
+    EXPECT_EQ(kTickerHandler, dut.special[isa::special::ProgramAddress]);
+    ExpectStateMatches();
+}
+
+TEST_F(RtlProcessorTest, UnmaskableInterruptRoutesInLockstep) {
+    constexpr uint32_t kUnmaskableHandler = 0x00100360U;
+    ASSERT_TRUE(oracle.Poke(isa::Address{kFlashBase + 5U * 4U}, kUnmaskableHandler));
+
+    std::vector<uint32_t> program{0x00000000U};
+    for (uint32_t const word : program) {
+        ASSERT_TRUE(oracle.Poke(isa::Address{next_program_address}, word));
+        next_program_address += sizeof(uint32_t);
+    }
+    dut.unmaskable_irq = 1;
+    oracle.TriggerUnmaskable();
+    oracle.Cycle();
+    ASSERT_TRUE(RunUntilRetire());
+    dut.unmaskable_irq = 0;
+
+    EXPECT_FALSE(dut.unsupported);
+    EXPECT_TRUE(oracle.ViewSpecial().exception_.unmaskable);
+    EXPECT_EQ(kUnmaskableHandler, dut.special[isa::special::ProgramAddress]);
+    ExpectStateMatches();
+}
+
+TEST_F(RtlProcessorTest, MaskedTickerInterruptIsDroppedInLockstep) {
+    oracle.GetSpecial().exception_mask_.ticker = 0;
+    dut.special[isa::special::ExceptionMask] &= ~(1U << 10U);
+
+    std::vector<uint32_t> program{0x00000000U};
+    for (uint32_t const word : program) {
+        ASSERT_TRUE(oracle.Poke(isa::Address{next_program_address}, word));
+        next_program_address += sizeof(uint32_t);
+    }
+    uint32_t const first_instruction = next_program_address - 4U;
+    dut.ticker_irq = 1;
+    oracle.TriggerTicker();
+    oracle.Cycle();
+    ASSERT_TRUE(RunUntilRetire());
+    dut.ticker_irq = 0;
+
+    EXPECT_FALSE(dut.unsupported);
+    EXPECT_FALSE(oracle.ViewSpecial().exception_.ticker);
+    EXPECT_EQ(first_instruction + 4U, dut.special[isa::special::ProgramAddress]);
+    ExpectStateMatches();
+}
+
+TEST_F(RtlProcessorTest, UnmaskableInterruptIgnoresTheMaskInLockstep) {
+    constexpr uint32_t kUnmaskableHandler = 0x001003C0U;
+    ASSERT_TRUE(oracle.Poke(isa::Address{kFlashBase + 5U * 4U}, kUnmaskableHandler));
+    // Bit 1 is the unmaskable bit; `operator&` preserves it, so clearing it must not
+    // drop the exception. The C++ field is reserved, so poke the raw word.
+    *reinterpret_cast<uint32_t*>(&oracle.GetSpecial().exception_mask_) &= ~(1U << 1U);
+    dut.special[isa::special::ExceptionMask] &= ~(1U << 1U);
+
+    std::vector<uint32_t> program{0x00000000U};
+    for (uint32_t const word : program) {
+        ASSERT_TRUE(oracle.Poke(isa::Address{next_program_address}, word));
+        next_program_address += sizeof(uint32_t);
+    }
+    dut.unmaskable_irq = 1;
+    oracle.TriggerUnmaskable();
+    oracle.Cycle();
+    ASSERT_TRUE(RunUntilRetire());
+    dut.unmaskable_irq = 0;
+
+    EXPECT_TRUE(oracle.ViewSpecial().exception_.unmaskable);
+    EXPECT_EQ(kUnmaskableHandler, dut.special[isa::special::ProgramAddress]);
+    ExpectStateMatches();
+}
+
+TEST_F(RtlProcessorTest, DeferredInterruptFiresAfterTheNextInstructionInLockstep) {
+    constexpr uint32_t kDeferredHandler = 0x00100380U;
+    ASSERT_TRUE(oracle.Poke(isa::Address{kFlashBase + 13U * 4U}, kDeferredHandler));
+
+    std::vector<uint32_t> program{0x00000000U, 0x00000000U};
+    for (uint32_t const word : program) {
+        ASSERT_TRUE(oracle.Poke(isa::Address{next_program_address}, word));
+        next_program_address += sizeof(uint32_t);
+    }
+    uint32_t const first_instruction = next_program_address - 8U;
+    dut.deferred_irq = 1;
+    oracle.TriggerDeferred();
+
+    oracle.Cycle();
+    ASSERT_TRUE(RunUntilRetire());
+    dut.deferred_irq = 0;
+    EXPECT_FALSE(oracle.ViewSpecial().exception_.deferred) << "deferred must wait one instruction";
+    EXPECT_EQ(first_instruction + 4U, dut.special[isa::special::ProgramAddress]);
+    ExpectStateMatches();
+
+    oracle.Cycle();
+    ASSERT_TRUE(RunUntilRetire());
+    EXPECT_TRUE(oracle.ViewSpecial().exception_.deferred);
+    EXPECT_EQ(kDeferredHandler, dut.special[isa::special::ProgramAddress]);
+    ExpectStateMatches();
+}
+
+TEST_F(RtlProcessorTest, NestedExceptionRoutesInLockstep) {
+    constexpr uint32_t kNestedHandler = 0x001003A0U;
+    ASSERT_TRUE(oracle.Poke(isa::Address{kFlashBase + 6U * 4U}, kNestedHandler));
+
+    // Pretend a bus fault put the processor in a handler, then execute a plain
+    // instruction: the sticky exception plus handler mode makes it nested.
+    oracle.GetSpecial().mode_.exception = 1;
+    oracle.GetSpecial().mode_.privileged = 1;
+    oracle.GetSpecial().mode_.nonprivileged = 0;
+    oracle.GetSpecial().exception_.bus_fault = 1;
+    dut.special[isa::special::Mode] = 3U;
+    dut.special[isa::special::Exception] = 1U << 3U;
+
+    std::vector<uint32_t> program{0x00000000U};
+    for (uint32_t const word : program) {
+        ASSERT_TRUE(oracle.Poke(isa::Address{next_program_address}, word));
+        next_program_address += sizeof(uint32_t);
+    }
+    oracle.Cycle();
+    ASSERT_TRUE(RunUntilRetire());
+
+    EXPECT_FALSE(dut.unsupported);
+    EXPECT_TRUE(oracle.ViewSpecial().exception_.nested);
+    EXPECT_EQ(kNestedHandler, dut.special[isa::special::ProgramAddress]);
+    ExpectStateMatches();
 }
 
 TEST_F(RtlProcessorTest, HaltStopsBothModelsAndHolds) {
@@ -544,6 +709,32 @@ TEST_F(RtlProcessorTest, LoadCanUseStackAndProgramAddressBases) {
 
     EXPECT_EQ(kStackData, Scratch(2));
     EXPECT_EQ(from_program_address.raw, Scratch(3));
+}
+
+TEST_F(RtlProcessorTest, LoadWithAnInvalidSpecialBaseFaultsBeforeIssuingMemoryRequest) {
+    using isa::Operand;
+    using namespace isa::instructions;
+    ASSERT_TRUE(oracle.Poke(isa::Address{kFlashBase + 32U}, kFaultHandler));
+
+    // `special` reuses `base` as a selector: 4 is the stack pointer and 0 the
+    // program address. Any other value is an instruction fault.
+    Instruction invalid{Load::FromStack(Operand{Operand::Type::Scratch, 3})};
+    invalid.loads.base = 3U;
+
+    std::vector<uint32_t> program;
+    LoadWord(program, 3, 0xCAFEF00DU);
+    RunProgram_Vector(program);
+
+    uint32_t const requests_before_invalid_load = bus_request_count;
+    ASSERT_TRUE(oracle.Poke(isa::Address{next_program_address}, invalid.raw));
+    oracle.Cycle();
+    ASSERT_TRUE(RunUntilRetire());
+
+    EXPECT_EQ(requests_before_invalid_load + 2U, bus_request_count)
+        << "only the instruction fetch and instruction-fault vector read should issue";
+    EXPECT_EQ(0xCAFEF00DU, Scratch(3)) << "faulting load must not write its destination";
+    EXPECT_EQ(kFaultHandler, dut.special[isa::special::ProgramAddress]);
+    ExpectStateMatches();
 }
 
 TEST_F(RtlProcessorTest, SaveWritesByteHalfWordAndWordLanes) {
@@ -651,6 +842,31 @@ TEST_F(RtlProcessorTest, FaultingSaveDoesNotUpdateMemoryOrPostIncrementBase) {
     ASSERT_TRUE(RunUntilRetire());
 
     EXPECT_EQ(kUnmappedAddress, Scratch(1)) << "faulting save must not update its base";
+    EXPECT_EQ(kFaultHandler, dut.special[isa::special::ProgramAddress]);
+    ExpectStateMatches();
+}
+
+TEST_F(RtlProcessorTest, SaveWithAnInvalidSpecialBaseFaultsBeforeIssuingMemoryRequest) {
+    using isa::Operand;
+    using namespace isa::instructions;
+    ASSERT_TRUE(oracle.Poke(isa::Address{kFlashBase + 32U}, kFaultHandler));
+
+    Instruction invalid{Save::ToStack(Operand{Operand::Type::Scratch, 2})};
+    invalid.save.base = 3U;
+
+    std::vector<uint32_t> program;
+    LoadWord(program, 2, 0xCAFEF00DU);
+    RunProgram_Vector(program);
+
+    uint32_t const requests_before_invalid_save = bus_request_count;
+    uint32_t const writes_before_invalid_save = static_cast<uint32_t>(write_transactions.size());
+    ASSERT_TRUE(oracle.Poke(isa::Address{next_program_address}, invalid.raw));
+    oracle.Cycle();
+    ASSERT_TRUE(RunUntilRetire());
+
+    EXPECT_EQ(requests_before_invalid_save + 2U, bus_request_count)
+        << "only the instruction fetch and instruction-fault vector read should issue";
+    EXPECT_EQ(writes_before_invalid_save, write_transactions.size()) << "faulting save must not write memory";
     EXPECT_EQ(kFaultHandler, dut.special[isa::special::ProgramAddress]);
     ExpectStateMatches();
 }

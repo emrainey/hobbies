@@ -58,6 +58,11 @@ module processor
     // External interrupt injection (one bit per source)
     input  logic [31:0] external_irq,
 
+    // Internal interrupt injection (rising-edge triggered, one instruction later)
+    input  logic ticker_irq,
+    input  logic unmaskable_irq,
+    input  logic deferred_irq,
+
     // Special registers, exposed for the lockstep harness (scratch and evaluation
     // live in `u_scratch`/`u_evaluation` and are read hierarchically)
     output word_t      special[SPECIAL_COUNT],
@@ -79,14 +84,9 @@ module processor
     // Special-register word indices (SPECIAL_*) come from the generated isa package,
     // which the C++ model binds to its own field offsets with static_asserts.
 
-    // Mode register layout. Packed structs list the most significant field first,
-    // the reverse of the C++ bitfield order (isa::Mode allocates from bit 0).
-    typedef struct packed {
-        logic [WORD_SIZE-3-1:0] reserved;
-        logic                   nonprivileged;
-        logic                   privileged;
-        logic                   exception;
-    } mode_t;
+    // Mode register layout (mode_t) comes from the generated isa package; packed
+    // structs list the most significant field first, the reverse of the C++
+    // bitfield order (isa::Mode allocates from bit 0).
 
     // Mode at reset: Exception=0, Privileged=0, NonPrivileged=1 (isa::Mode's default).
     localparam mode_t MODE_RESET = '{nonprivileged: 1'b1, default: '0};
@@ -176,15 +176,6 @@ module processor
     localparam byte_t EVAL_COMPARISON_EQUAL = comparison_equal();
 
     // Manual constants (not part of the generated isa package).
-    localparam int EXCEPTION_PRIVILEGE_FAULT = 11;
-    localparam int EXCEPTION_EXTERNAL = 13;
-    localparam logic [31:0] EXCEPTION_MASK_PRESERVED_BITS = 32'd3;
-    localparam logic [3:0] VECTOR_BUS_FAULT_HANDLER = 4'd7;
-    localparam logic [3:0] VECTOR_ARITHMETIC_FAULT_HANDLER = 4'd9;
-    localparam logic [3:0] VECTOR_STACK_FAULT_HANDLER = 4'd10;
-    localparam logic [3:0] VECTOR_TRIPPED_HANDLER = 4'd11;
-    localparam logic [3:0] VECTOR_PRIVILEGE_HANDLER = 4'd15;
-    localparam logic [4:0] VECTOR_EXTERNAL_HANDLER_TABLE = 5'd17;
     localparam logic [31:0] MODE_EXCEPTION = 32'd3;
 
     // Privileged instructions (mirrors isa::IsPrivilegedInstruction).
@@ -419,28 +410,8 @@ module processor
         .underflow (fp_mul_underflow)
     );
 
-    // External interrupts: lowest enabled pending source.
-    logic external_interrupt_pending;
-    logic [4:0] external_source_sel;
-    logic external_found;
-    logic [31:0] external_pending_effective;
-
-    // Edge detection for level-sensitive IRQ inputs.
-    logic [31:0] external_irq_prev;
-    always_comb begin
-        external_pending_effective = special[SPECIAL_EXTERNAL_PENDING] | external_irq;
-        external_interrupt_pending = (((external_pending_effective & special[SPECIAL_EXTERNAL_MASK]) != 0) &&
-                                     (mode_t'(special[SPECIAL_MODE]).nonprivileged || mode_t'(special[SPECIAL_MODE]).privileged));
-        external_source_sel = 5'd0;
-        external_found = 1'b0;
-        for (int i = 0; i < 32; i++) begin
-            if (!external_found &&
-                ((external_pending_effective & special[SPECIAL_EXTERNAL_MASK] & (32'd1 << i)) != 0)) begin
-                external_source_sel = i[4:0];
-                external_found = 1'b1;
-            end
-        end
-    end
+    // Interrupt sources, nested promotion and the handler ladder live in
+    // u_interrupts; see the instantiation after the datapath fault report.
 
     // Floating division by a value whose magnitude is below FLT_EPSILON raises
     // an instruction fault (matches C++).
@@ -716,72 +687,61 @@ module processor
                             (state == S_SWAP_READ_RESPONSE) || (state == S_SWAP_WRITE_RESPONSE)) &&
                             mem_rsp_valid && mem_rsp_ready && mem_rsp_fault;
 
+    // Datapath fault report consumed by the interrupt controller.
+    logic fault_bus;
+    logic fault_instruction;
+    logic fault_arithmetic;
+    logic fault_stack;
+    logic fault_privilege;
+    logic fault_tripped;
+
+    assign fault_bus = data_bus_fault ||
+                       (decoded_op == OP_LEAP && !leap_is_immediate && cond_pass && leap_overflow) ||
+                       ((decoded_op == OP_PUSH || decoded_op == OP_PULL) && push_pull_bus_fault);
+    assign fault_instruction = instruction_fault || (alu_fault && !alu_eva.arithmetic.undefined);
+    assign fault_arithmetic = (alu_fault && alu_eva.arithmetic.undefined) ||
+                              (decoded_op == OP_FLOATING_DIVISION && fp_divisor_too_small);
+    assign fault_stack = ((decoded_op == OP_GROW || decoded_op == OP_FALL) && cond_pass && stack_fault_this) ||
+                         ((decoded_op == OP_PUSH || decoded_op == OP_PULL) && !push_pull_bounds_ok);
+    assign fault_privilege = is_privileged_op(decoded_op) &&
+                             mode_t'(special[SPECIAL_MODE]).nonprivileged;
+    assign fault_tripped = decoded_op == OP_TRIP && cond_pass &&
+                           !mode_t'(special[SPECIAL_MODE]).nonprivileged;
+
     // The exception state after this commit; any set bit redirects through the table.
     word_t exception_next;
-    /* verilator lint_off UNOPTFLAT */
-    always_comb begin
-        exception_next = special[SPECIAL_EXCEPTION];
-        if (data_bus_fault) begin
-            exception_next[EXCEPTION_BUS_FAULT] = 1'b1;
-        end
-        if (instruction_fault) begin
-            exception_next[EXCEPTION_INSTRUCTION_FAULT] = 1'b1;
-        end
-        if (alu_fault) begin
-            if (alu_eva.arithmetic.undefined) begin
-                exception_next[EXCEPTION_ARITHMETIC_FAULT] = 1'b1;
-            end else begin
-                exception_next[EXCEPTION_INSTRUCTION_FAULT] = 1'b1;
-            end
-        end
-        if (decoded_op == OP_FLOATING_DIVISION && fp_divisor_too_small) begin
-            exception_next[EXCEPTION_ARITHMETIC_FAULT] = 1'b1;
-        end
-        if (is_privileged_op(decoded_op) &&
-            mode_t'(special[SPECIAL_MODE]).nonprivileged) begin
-            exception_next[EXCEPTION_PRIVILEGE_FAULT] = 1'b1;
-        end
-        if (decoded_op == OP_LEAP && !leap_is_immediate && cond_pass && leap_overflow) begin
-            exception_next[EXCEPTION_BUS_FAULT] = 1'b1;
-        end
-        if ((decoded_op == OP_GROW || decoded_op == OP_FALL) && cond_pass && stack_fault_this) begin
-            exception_next[EXCEPTION_STACK_FAULT] = 1'b1;
-        end
-        if ((decoded_op == OP_PUSH || decoded_op == OP_PULL) && !push_pull_bounds_ok) begin
-            exception_next[EXCEPTION_STACK_FAULT] = 1'b1;
-        end
-        if ((decoded_op == OP_PUSH || decoded_op == OP_PULL) && push_pull_bus_fault) begin
-            exception_next[EXCEPTION_BUS_FAULT] = 1'b1;
-        end
-        if (decoded_op == OP_TRIP && cond_pass && !mode_t'(special[SPECIAL_MODE]).nonprivileged) begin
-            exception_next[EXCEPTION_TRIPPED] = 1'b1;
-        end
-        if (external_interrupt_pending) begin
-            exception_next[EXCEPTION_EXTERNAL] = 1'b1;
-        end
-
-        // Apply the exception mask (reset/unmaskable bits 0/1 are not maskable).
-        exception_next = exception_next & (special[SPECIAL_EXCEPTION_MASK] | EXCEPTION_MASK_PRESERVED_BITS);
-    end
-    /* verilator lint_on UNOPTFLAT */
-
     logic [3:0] exception_vector_index;
-    always_comb begin
-        if (exception_next[EXCEPTION_BUS_FAULT])
-            exception_vector_index = VECTOR_BUS_FAULT_HANDLER;
-        else if (exception_next[EXCEPTION_INSTRUCTION_FAULT])
-            exception_vector_index = VECTOR_INSTRUCTION_FAULT_HANDLER;
-        else if (exception_next[EXCEPTION_ARITHMETIC_FAULT])
-            exception_vector_index = VECTOR_ARITHMETIC_FAULT_HANDLER;
-        else if (exception_next[EXCEPTION_STACK_FAULT])
-            exception_vector_index = VECTOR_STACK_FAULT_HANDLER;
-        else if (exception_next[EXCEPTION_TRIPPED])
-            exception_vector_index = VECTOR_TRIPPED_HANDLER;
-        else if (exception_next[EXCEPTION_PRIVILEGE_FAULT])
-            exception_vector_index = VECTOR_PRIVILEGE_HANDLER;
-        else
-            exception_vector_index = VECTOR_INSTRUCTION_FAULT_HANDLER;
-    end
+    logic [4:0] external_source_sel;
+    logic [31:0] external_pending_set;
+    logic external_selected;
+
+    /* verilator lint_off UNOPTFLAT */
+    interrupt_controller u_interrupts (
+        .clk                   (clk),
+        .reset                 (reset),
+        .consume               (state == S_DECODE),
+        .exception             (special[SPECIAL_EXCEPTION]),
+        .exception_mask        (special[SPECIAL_EXCEPTION_MASK]),
+        .mode                  (mode_t'(special[SPECIAL_MODE])),
+        .external_pending      (special[SPECIAL_EXTERNAL_PENDING]),
+        .external_mask         (special[SPECIAL_EXTERNAL_MASK]),
+        .bus_fault             (fault_bus),
+        .instruction_fault     (fault_instruction),
+        .arithmetic_fault      (fault_arithmetic),
+        .stack_fault           (fault_stack),
+        .privilege_fault       (fault_privilege),
+        .tripped               (fault_tripped),
+        .external_irq          (external_irq),
+        .ticker_irq            (ticker_irq),
+        .unmaskable_irq        (unmaskable_irq),
+        .deferred_irq          (deferred_irq),
+        .exception_next        (exception_next),
+        .vector_index          (exception_vector_index),
+        .external_selected     (external_selected),
+        .external_source       (external_source_sel),
+        .external_pending_set  (external_pending_set)
+    );
+    /* verilator lint_on UNOPTFLAT */
 
     logic commit_valid;
     assign commit_valid = (state == S_COMMIT) && !fetch_fault && supported_op && !blu_fault && !alu_fault &&
@@ -1114,7 +1074,6 @@ module processor
             vector_index <= '0;
             external_table_base <= '0;
             external_fetch_state <= 2'd0;
-            external_irq_prev <= '0;
             dbg <= '0;
 
             cond_pass   <= 1'b0;
@@ -1136,9 +1095,8 @@ module processor
             special[SPECIAL_MODE] <= MODE_RESET;
             special[SPECIAL_EXCEPTION_MASK] <= 32'hFFFFFFFF;
         end else begin
-            // Latch external interrupts on rising edges.
-            special[SPECIAL_EXTERNAL_PENDING] <= special[SPECIAL_EXTERNAL_PENDING] | (external_irq & ~external_irq_prev);
-            external_irq_prev <= external_irq;
+            // Latch external interrupt rising edges (edge detect lives in u_interrupts).
+            special[SPECIAL_EXTERNAL_PENDING] <= special[SPECIAL_EXTERNAL_PENDING] | external_pending_set;
             case (state)
                 S_BOOT_REQUEST: begin
                     if (mem_req_ready) begin
@@ -1316,7 +1274,7 @@ module processor
                             special[SPECIAL_MODE] <= MODE_EXCEPTION; // exception + privileged
                             dbg <= '{external_pending: special[SPECIAL_EXTERNAL_PENDING],
                                      last_exception_type: 5'(exception_vector_index)};
-                            if (exception_next[EXCEPTION_EXTERNAL]) begin
+                            if (external_selected) begin
                                 special[SPECIAL_EXTERNAL_SOURCE] <= 32'(external_source_sel);
                                 special[SPECIAL_EXTERNAL_PENDING] <=
                                     special[SPECIAL_EXTERNAL_PENDING] & ~(32'd1 << external_source_sel);

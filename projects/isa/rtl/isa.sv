@@ -17,6 +17,8 @@ localparam int SCRATCH_INDEX_W = $clog2(SCRATCH_COUNT);
 localparam int EVAL_INDEX_W = $clog2(EVAL_COUNT);
 localparam int SHIFT_W = $clog2(WORD_SIZE);
 localparam int REG_INDEX_W = ((SCRATCH_INDEX_W) > (EVAL_INDEX_W) ? (SCRATCH_INDEX_W) : (EVAL_INDEX_W));
+localparam int WORD_BYTES = WORD_SIZE / 8;
+localparam int WORD_BYTES_SHIFT = $clog2(WORD_BYTES);
 
 // "byte" is a reserved SystemVerilog keyword, so the types carry a _t suffix
 typedef logic [(WORD_SIZE/4)-1:0] byte_t;

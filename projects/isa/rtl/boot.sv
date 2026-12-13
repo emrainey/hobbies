@@ -48,7 +48,7 @@ module boot (
     assign mem_req_valid = !reset && (bstate == B_REQUEST);
     assign mem_rsp_ready = !reset && (bstate == B_RESPONSE);
     assign mem_addr      = (bstate == B_REQUEST)
-                             ? (DEFAULT_VECTOR_TABLE_ADDRESS + (address_t'(boot_index) << 2))
+                             ? (DEFAULT_VECTOR_TABLE_ADDRESS + (address_t'(boot_index) << WORD_BYTES_SHIFT))
                              : '0;
     assign done          = !reset && (bstate == B_RESPONSE) && mem_rsp_valid &&
                            (boot_index == BOOT_RESET_HANDLER);

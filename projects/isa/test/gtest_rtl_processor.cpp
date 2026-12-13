@@ -1461,3 +1461,38 @@ TEST_F(RtlProcessorTest, FaultThroughAnErasedHandlerSlotMatchesTheFastModel) {
     ASSERT_TRUE(RunUntilRetire());
     ExpectStateMatches();
 }
+
+TEST_F(RtlProcessorTest, PushThenPullRoundTripsRegistersInLockstep) {
+    using namespace isa::instructions;
+    constexpr uint16_t kMask = (1U << 1U) | (1U << 3U) | (1U << 15U);
+
+    std::vector<uint32_t> program;
+    LoadWord(program, 1, 0x11223344U);
+    LoadWord(program, 3, 0x55667788U);
+    LoadWord(program, 15, 0xCAFEBABEU);
+    RunProgram_Vector(program);
+
+    write_transactions.clear();
+    RunProgram({
+        Encode(Push{isa::Immediate<16>{kMask}}),
+        Encode(Zero{isa::Operand{isa::Operand::Type::Mask, isa::Immediate<16>{kMask}}}),
+        Encode(Pull{isa::Immediate<16>{kMask}}),
+    });
+
+    // Pin the exact ascending addresses and register values emitted by RTL PUSH.
+    ASSERT_EQ(3U, write_transactions.size());
+    EXPECT_EQ(kStackInitial - 12U, write_transactions[0].address);
+    EXPECT_EQ(0x11223344U, write_transactions[0].data);
+    EXPECT_EQ(0xFU, write_transactions[0].strobe);
+    EXPECT_EQ(kStackInitial - 8U, write_transactions[1].address);
+    EXPECT_EQ(0x55667788U, write_transactions[1].data);
+    EXPECT_EQ(0xFU, write_transactions[1].strobe);
+    EXPECT_EQ(kStackInitial - 4U, write_transactions[2].address);
+    EXPECT_EQ(0xCAFEBABEU, write_transactions[2].data);
+    EXPECT_EQ(0xFU, write_transactions[2].strobe);
+
+    EXPECT_EQ(0x11223344U, Scratch(1));
+    EXPECT_EQ(0x55667788U, Scratch(3));
+    EXPECT_EQ(0xCAFEBABEU, Scratch(15));
+    EXPECT_EQ(kStackInitial, dut.special[isa::special::StackCurrent]);
+}

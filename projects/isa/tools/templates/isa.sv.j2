@@ -12,6 +12,8 @@ localparam int {{ p.sv }} = {{ p.value }};
 {% for d in derived %}
 localparam int {{ d.sv }} = {{ d.sv_expr }};
 {% endfor %}
+localparam int WORD_BYTES = WORD_SIZE / 8;
+localparam int WORD_BYTES_SHIFT = $clog2(WORD_BYTES);
 
 // "byte" is a reserved SystemVerilog keyword, so the types carry a _t suffix
 typedef logic [(WORD_SIZE/4)-1:0] byte_t;

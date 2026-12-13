@@ -2,9 +2,9 @@
 // instructions, bitwise operations, and variable-latency LOAD.
 //
 // Fetch, decode (operand read) and commit are separate states. Reset boot lives
-// in `boot.sv`, scratch and evaluation state live in the
-// register_file/evaluation_file submodules (`regfile.sv`), and special
-// registers live in `csr.sv`.
+// in `boot.sv`, data-memory transactions (`load`/`save`/`swap`/`push`/`pull`)
+// live in `mem_stage.sv`, scratch and evaluation state live in `regfile.sv`,
+// and special registers live in `csr.sv`.
 //
 // Fetch, decode and commit are serialized. Bus requests use a decoupled
 // request/response handshake: request fields remain stable until accepted, and the
@@ -50,15 +50,15 @@ module processor
     input  logic       mem_req_ready,
     output logic       mem_write,
     output address_t   mem_addr,
-    output word_t      mem_wdata,
-    output logic [3:0] mem_wstrb,
-    input  logic       mem_rsp_valid,
-    output logic       mem_rsp_ready,
-    input  word_t      mem_rsp_data,
-    input  logic       mem_rsp_fault,
+    output word_t                  mem_wdata,
+    output logic [WORD_BYTES-1:0]  mem_wstrb,
+    input  logic                   mem_rsp_valid,
+    output logic                   mem_rsp_ready,
+    input  word_t                  mem_rsp_data,
+    input  logic                   mem_rsp_fault,
 
     // External interrupt injection (one bit per source)
-    input  logic [31:0] external_irq,
+    input  word_t                  external_irq,
 
     // Internal interrupt injection (rising-edge triggered, one instruction later)
     input  logic ticker_irq,
@@ -99,14 +99,8 @@ module processor
         S_FETCH_RESPONSE,
         S_DECODE,
         S_COMMIT,
-        S_LOAD_RESPONSE,
-        S_SAVE_RESPONSE,
-        S_SWAP_READ_RESPONSE,
-        S_SWAP_WRITE_REQUEST,
-        S_SWAP_WRITE_RESPONSE,
+        S_MEM,
         S_BACK_RESPONSE,
-        S_PUSH_PULL_REQUEST,
-        S_PUSH_PULL_RESPONSE,
         S_CALL_RESPONSE,
         S_VECTOR_REQUEST,
         S_VECTOR_RESPONSE,
@@ -115,12 +109,6 @@ module processor
 
     state_e     state;
     logic       cond_pass;
-    logic       push_pull_is_push;
-    logic [15:0] push_pull_mask;
-    logic [4:0]  push_pull_index;
-    logic [31:0] push_pull_address;
-    logic [31:0] push_pull_end;
-    logic       push_pull_bus_fault;
     logic [3:0] vector_index;
 
     // Reset vector-table boot controller (owns the 5-word boot sequence).
@@ -153,11 +141,6 @@ module processor
     word_t instruction;
     logic  fetch_fault;
 
-    // Latched swap operands and read data, held across the two bus transactions.
-    address_t swap_address_reg;
-    word_t    swap_wdata_reg;
-    word_t    swap_read_data_reg;
-
     // The instruction viewed as any of the generated formats, and the effective
     // operation from the shared combinational decoder.
     instruction_t view;
@@ -165,18 +148,6 @@ module processor
     logic         decoded_valid;
 
     always_comb view = instruction;
-
-    function automatic int first_set_bit(input [15:0] mask);
-        for (int i = 0; i < 16; i++)
-            if (mask[i]) return i;
-        return 16;
-    endfunction
-
-    function automatic int next_set_bit(input [15:0] mask, input int after);
-        for (int i = after + 1; i < 16; i++)
-            if (mask[i]) return i;
-        return 16;
-    endfunction
 
     decoder u_decoder (
         .instruction(instruction),
@@ -196,7 +167,7 @@ module processor
     localparam byte_t EVAL_COMPARISON_EQUAL = comparison_equal();
 
     // Manual constants (not part of the generated isa package).
-    localparam logic [31:0] MODE_EXCEPTION = 32'd3;
+    localparam word_t MODE_EXCEPTION = word_t'(3);
 
     // Privileged instructions (mirrors isa::IsPrivilegedInstruction).
     function automatic logic is_privileged_op(op_e code);
@@ -231,84 +202,48 @@ module processor
     logic supported_op;
     assign supported_op = decoded_valid && is_implemented(decoded_op);
 
-    logic memory_encoding_valid;
-    always_comb begin
-        memory_encoding_valid = 1'b1;
-        if (decoded_op == OP_LOAD || decoded_op == OP_SAVE) begin
-            case (view.memory.size)
-                SIZE_BYTE: memory_encoding_valid = 1'b1;
-                SIZE_HALF: memory_encoding_valid = view.memory.shift <= 1;
-                SIZE_WORD: memory_encoding_valid = view.memory.shift == 0;
-                default:   memory_encoding_valid = 1'b0;
-            endcase
-            if (view.memory.special && view.memory.base != 4 && view.memory.base != 0) begin
-                memory_encoding_valid = 1'b0;
-            end
-        end
-    end
+    // Data-memory stage signals (driven by u_mem below).
+    logic             mem_is_op;
+    logic             mem_accepted;
+    logic             mem_done;
+    logic             mem_encoding_valid;
+    logic             mem_stack_fault;
+    logic             mem_bus_fault;
+    logic             mem_stack_current_we;
+    address_t         mem_stack_current_wdata;
+    scratch_control_t mem_s_read_control;
+    scratch_index_t   mem_s_read_index[0:1];
+    scratch_control_t mem_s_write_control;
+    scratch_index_t   mem_s_write_index[0:1];
+    word_t            mem_s_write_data[0:1];
+    logic             mem_stage_req_valid;
+    logic             mem_stage_write;
+    address_t         mem_stage_addr;
+    word_t                 mem_stage_wdata;
+    logic [WORD_BYTES-1:0] mem_stage_wstrb;
+    logic             mem_stage_rsp_ready;
 
-    address_t load_address;
     always_comb begin
-        if (view.memory.special) begin
-            load_address = view.memory.base == 4 ? special[SPECIAL_STACK_CURRENT] : special[SPECIAL_PROGRAM_ADDRESS];
-        end else begin
-            load_address = s_read_data[0] + (view.memory.off ? address_t'(view.memory.imm) : '0);
-        end
-    end
-
-    // Swap addresses the word in Sb; Sa is the value written.
-    address_t swap_address;
-    always_comb begin
-        swap_address = s_read_data[0];
-    end
-    always_comb begin
-        mem_req_valid = !reset && ( ((state == S_BOOT) && boot_req_valid) || (state == S_FETCH_REQUEST) ||
+        mem_req_valid = !reset && ( ((state == S_BOOT) && boot_req_valid) ||
+                                    (state == S_FETCH_REQUEST) ||
                                     (state == S_VECTOR_REQUEST) ||
-                                    (state == S_COMMIT && commit_valid &&
-                                     (decoded_op == OP_LOAD || decoded_op == OP_SAVE || decoded_op == OP_SWAP ||
-                                      (decoded_op == OP_BACK && view.back.zero))) ||
-                                    (state == S_SWAP_WRITE_REQUEST) ||
-                                    (state == S_PUSH_PULL_REQUEST) ||
+                                    ((state == S_COMMIT || state == S_MEM) && mem_stage_req_valid) ||
+                                    (state == S_COMMIT && commit_valid && decoded_op == OP_BACK && view.back.zero) ||
                                     (state == S_COMMIT && commit_valid && decoded_op == OP_CALL && cond_pass) );
-        mem_rsp_ready = !reset && ( ((state == S_BOOT) && boot_rsp_ready) || (state == S_FETCH_RESPONSE) ||
-                                   (state == S_VECTOR_RESPONSE) || state == S_LOAD_RESPONSE ||
-                                   state == S_SAVE_RESPONSE || state == S_SWAP_READ_RESPONSE ||
-                                   state == S_SWAP_WRITE_RESPONSE || state == S_BACK_RESPONSE ||
-                                   state == S_PUSH_PULL_RESPONSE || state == S_CALL_RESPONSE);
+        mem_rsp_ready = !reset && ( ((state == S_BOOT) && boot_rsp_ready) ||
+                                    (state == S_FETCH_RESPONSE) ||
+                                    (state == S_VECTOR_RESPONSE) ||
+                                    ((state == S_MEM) && mem_stage_rsp_ready) ||
+                                    (state == S_BACK_RESPONSE) ||
+                                    (state == S_CALL_RESPONSE) );
         mem_write = 1'b0;
         mem_wdata = '0;
         mem_wstrb = '0;
 
-        if (state == S_COMMIT && commit_valid && decoded_op == OP_SAVE) begin
-            mem_write = 1'b1;
-            case (view.memory.size)
-                SIZE_BYTE: begin
-                    mem_wstrb = 4'b0001 << view.memory.shift;
-                    mem_wdata = word_t'(s_read_data[1][7:0]) << (view.memory.shift * 8);
-                end
-                SIZE_HALF: begin
-                    mem_wstrb = 4'b0011 << (view.memory.shift * 2);
-                    mem_wdata = word_t'(s_read_data[1][15:0]) << (view.memory.shift * 16);
-                end
-                default: begin
-                    mem_wstrb = 4'b1111;
-                    mem_wdata = s_read_data[1];
-                end
-            endcase
-        end
-
-        if (state == S_SWAP_WRITE_REQUEST) begin
-            mem_write = 1'b1;
-            mem_wstrb = 4'b1111;
-            mem_wdata = swap_wdata_reg;
-        end
-
-        if (state == S_PUSH_PULL_REQUEST) begin
-            if (push_pull_is_push) begin
-                mem_write = 1'b1;
-                mem_wstrb = 4'b1111;
-                mem_wdata = s_read_data[0];
-            end
+        if ((state == S_COMMIT && mem_is_op) || (state == S_MEM)) begin
+            mem_write = mem_stage_write;
+            mem_wdata = mem_stage_wdata;
+            mem_wstrb = mem_stage_wstrb;
         end
 
         if (state == S_BOOT) begin
@@ -317,25 +252,17 @@ module processor
             mem_addr = special[SPECIAL_PROGRAM_ADDRESS];
         end else if (state == S_VECTOR_REQUEST) begin
             if (external_fetch_state == 2'd1)
-                mem_addr = special[SPECIAL_VECTOR_TABLE_ADDRESS] + (address_t'(VECTOR_EXTERNAL_HANDLER_TABLE) << 2);
+                mem_addr = special[SPECIAL_VECTOR_TABLE_ADDRESS] + (address_t'(VECTOR_EXTERNAL_HANDLER_TABLE) << WORD_BYTES_SHIFT);
             else if (external_fetch_state == 2'd2)
-                mem_addr = external_table_base + (address_t'(special[SPECIAL_EXTERNAL_SOURCE]) << 2);
+                mem_addr = external_table_base + (address_t'(special[SPECIAL_EXTERNAL_SOURCE]) << WORD_BYTES_SHIFT);
             else
-                mem_addr = special[SPECIAL_VECTOR_TABLE_ADDRESS] + (address_t'(vector_index) << 2);
-        end else if (state == S_COMMIT && (decoded_op == OP_LOAD || decoded_op == OP_SAVE || decoded_op == OP_SWAP)) begin
-            if (decoded_op == OP_SWAP) begin
-                mem_addr = swap_address;
-            end else begin
-                mem_addr = load_address;
-            end
+                mem_addr = special[SPECIAL_VECTOR_TABLE_ADDRESS] + (address_t'(vector_index) << WORD_BYTES_SHIFT);
+        end else if ((state == S_COMMIT && mem_is_op) || (state == S_MEM)) begin
+            mem_addr = mem_stage_addr;
         end else if (state == S_COMMIT && commit_valid && decoded_op == OP_BACK && view.back.zero) begin
-            mem_addr = special[SPECIAL_VECTOR_TABLE_ADDRESS] + 32'd64;
-        end else if (state == S_PUSH_PULL_REQUEST) begin
-            mem_addr = push_pull_address;
+            mem_addr = special[SPECIAL_VECTOR_TABLE_ADDRESS] + (address_t'(VECTOR_SAFE_HANDLER) << WORD_BYTES_SHIFT);
         end else if (state == S_COMMIT && commit_valid && decoded_op == OP_CALL && cond_pass) begin
-            mem_addr = special[SPECIAL_VECTOR_TABLE_ADDRESS] + 32'd48;
-        end else if (state == S_SWAP_WRITE_REQUEST) begin
-            mem_addr = swap_address_reg;
+            mem_addr = special[SPECIAL_VECTOR_TABLE_ADDRESS] + (address_t'(VECTOR_SYSTEM_CALL_HANDLER) << WORD_BYTES_SHIFT);
         end else begin
             mem_addr = '0;
         end
@@ -591,15 +518,6 @@ module processor
         alu_write_data = (s_read_data[0] & ~alu_mask) | (alu_result & alu_mask);
     end
 
-    word_t load_value;
-    always_comb begin
-        case (view.memory.size)
-            SIZE_BYTE: load_value = (mem_rsp_data >> (view.memory.shift * 8)) & 32'h0000_00FF;
-            SIZE_HALF: load_value = (mem_rsp_data >> (view.memory.shift * 16)) & 32'h0000_FFFF;
-            default:   load_value = mem_rsp_data;
-        endcase
-    end
-
     evaluation_t comp_eval;
     always_comb begin
         comp_eval = '0;
@@ -621,11 +539,12 @@ module processor
     logic leap_is_immediate;
     assign leap_is_immediate = view.leap_immediate.immediate;
 
-    logic signed [63:0] leap_byte_offset;
-    assign leap_byte_offset = $signed({{54{view.leap.imm[9]}}, view.leap.imm}) * 64'sd4;
+    logic signed [WORD_SIZE*2-1:0] leap_byte_offset;
+    assign leap_byte_offset = $signed({{(WORD_SIZE*2 - IMM10_W){view.leap.imm[IMM10_W-1]}}, view.leap.imm}) *
+                              $signed(long_t'(WORD_BYTES));
 
     word_t leap_imm_target;
-    assign leap_imm_target = {view.leap_immediate.imm, 2'b00};
+    assign leap_imm_target = {view.leap_immediate.imm, {WORD_BYTES_SHIFT{1'b0}}};
 
     word_t leap_base;
     assign leap_base = s_read_data[0];
@@ -635,10 +554,10 @@ module processor
         leap_overflow = 1'b0;
         if (decoded_op == OP_LEAP && !leap_is_immediate && cond_pass) begin
             if (leap_byte_offset > 0) begin
-                if (leap_base > 32'hFFFFFFFF - leap_byte_offset[31:0])
+                if (leap_base > word_t'('1) - word_t'(leap_byte_offset))
                     leap_overflow = 1'b1;
             end else if (leap_byte_offset < 0) begin
-                if (leap_base < (32'd0 - leap_byte_offset[31:0]))
+                if (leap_base < (word_t'(0) - word_t'(leap_byte_offset)))
                     leap_overflow = 1'b1;
             end
         end
@@ -647,51 +566,71 @@ module processor
     word_t leap_target;
     always_comb begin
         if (leap_byte_offset > 0)
-            leap_target = leap_base + leap_byte_offset[31:0];
+            leap_target = leap_base + word_t'(leap_byte_offset);
         else if (leap_byte_offset < 0)
-            leap_target = leap_base - (32'd0 - leap_byte_offset[31:0]);
+            leap_target = leap_base - (word_t'(0) - word_t'(leap_byte_offset));
         else
             leap_target = leap_base;
     end
 
-    logic [63:0] grow_fall_next64;
-    logic stack_fault_this;
+    long_t grow_fall_next64;
+    logic  stack_fault_this;
     always_comb begin
-        grow_fall_next64 = 64'd0;
+        grow_fall_next64 = '0;
         stack_fault_this = 1'b0;
         if ((decoded_op == OP_GROW || decoded_op == OP_FALL) && cond_pass) begin
             if (decoded_op == OP_GROW)
-                grow_fall_next64 = 64'(special[SPECIAL_STACK_CURRENT]) - (64'(view.frame.imm) * 64'd4);
+                grow_fall_next64 = long_t'(special[SPECIAL_STACK_CURRENT]) - (long_t'(view.frame.imm) * long_t'(WORD_BYTES));
             else
-                grow_fall_next64 = 64'(special[SPECIAL_STACK_CURRENT]) + (64'(view.frame.imm) * 64'd4);
-            if (grow_fall_next64 < 64'(special[SPECIAL_STACK_BASE]) || grow_fall_next64 > 64'(special[SPECIAL_STACK_LIMIT]))
+                grow_fall_next64 = long_t'(special[SPECIAL_STACK_CURRENT]) + (long_t'(view.frame.imm) * long_t'(WORD_BYTES));
+            if (grow_fall_next64 < long_t'(special[SPECIAL_STACK_BASE]) || grow_fall_next64 > long_t'(special[SPECIAL_STACK_LIMIT]))
                 stack_fault_this = 1'b1;
         end
     end
 
-    logic [3:0]  push_pull_count;
-
     // External interrupt table fetch state.
-    logic [31:0] external_table_base;
-    logic [1:0]  external_fetch_state;
-    logic [31:0] push_pull_size;
-    logic        push_pull_bounds_ok;
-    logic [63:0] push_pull_end64;
-    always_comb begin
-        push_pull_count = 4'($countones(view.push_pull.mask));
-        push_pull_size = 32'(push_pull_count) * 32'd4;
-        if (decoded_op == OP_PUSH) begin
-            push_pull_end64 = 64'(special[SPECIAL_STACK_CURRENT]) - 64'(push_pull_size);
-            push_pull_bounds_ok = (64'(special[SPECIAL_STACK_BASE]) <= push_pull_end64) &&
-                                  (push_pull_end64 <= 64'(special[SPECIAL_STACK_LIMIT])) &&
-                                  (64'(push_pull_size) <= 64'(special[SPECIAL_STACK_LIMIT]) - push_pull_end64);
-        end else begin
-            push_pull_end64 = 64'(special[SPECIAL_STACK_CURRENT]) + 64'(push_pull_size);
-            push_pull_bounds_ok = (64'(special[SPECIAL_STACK_BASE]) <= 64'(special[SPECIAL_STACK_CURRENT])) &&
-                                  (64'(special[SPECIAL_STACK_CURRENT]) <= 64'(special[SPECIAL_STACK_LIMIT])) &&
-                                  (64'(push_pull_size) <= 64'(special[SPECIAL_STACK_LIMIT]) - 64'(special[SPECIAL_STACK_CURRENT]));
-        end
-    end
+    address_t   external_table_base;
+    logic [1:0] external_fetch_state;
+
+    logic commit_valid;
+    assign commit_valid = (state == S_COMMIT) && !fetch_fault && supported_op && !blu_fault && !alu_fault &&
+                          ((decoded_op != OP_LOAD && decoded_op != OP_SAVE) || mem_encoding_valid);
+
+    mem_stage u_mem (
+        .clk                (clk),
+        .reset              (reset),
+        .start              (commit_valid),
+        .decoded_op         (decoded_op),
+        .view               (view),
+        .is_op              (mem_is_op),
+        .accepted           (mem_accepted),
+        .done               (mem_done),
+        .encoding_valid     (mem_encoding_valid),
+        .stack_fault        (mem_stack_fault),
+        .bus_fault          (mem_bus_fault),
+        .program_address    (special[SPECIAL_PROGRAM_ADDRESS]),
+        .stack_base         (special[SPECIAL_STACK_BASE]),
+        .stack_current      (special[SPECIAL_STACK_CURRENT]),
+        .stack_limit        (special[SPECIAL_STACK_LIMIT]),
+        .stack_current_we   (mem_stack_current_we),
+        .stack_current_wdata(mem_stack_current_wdata),
+        .s_read_control     (mem_s_read_control),
+        .s_read_index       (mem_s_read_index),
+        .s_read_data        (s_read_data),
+        .s_write_control    (mem_s_write_control),
+        .s_write_index      (mem_s_write_index),
+        .s_write_data       (mem_s_write_data),
+        .mem_req_valid      (mem_stage_req_valid),
+        .mem_req_ready      (mem_req_ready),
+        .mem_write          (mem_stage_write),
+        .mem_addr           (mem_stage_addr),
+        .mem_wdata          (mem_stage_wdata),
+        .mem_wstrb          (mem_stage_wstrb),
+        .mem_rsp_valid      (mem_rsp_valid),
+        .mem_rsp_ready      (mem_stage_rsp_ready),
+        .mem_rsp_data       (mem_rsp_data),
+        .mem_rsp_fault      (mem_rsp_fault)
+    );
 
     logic control_transferred;
     always_comb begin
@@ -711,12 +650,7 @@ module processor
     logic instruction_fault;
     assign instruction_fault = (state == S_COMMIT) && !fetch_fault &&
                                (!decoded_valid || blu_fault ||
-                                ((decoded_op == OP_LOAD || decoded_op == OP_SAVE) && !memory_encoding_valid));
-
-    logic data_bus_fault;
-    assign data_bus_fault = ((state == S_LOAD_RESPONSE) || (state == S_SAVE_RESPONSE) ||
-                            (state == S_SWAP_READ_RESPONSE) || (state == S_SWAP_WRITE_RESPONSE)) &&
-                            mem_rsp_valid && mem_rsp_ready && mem_rsp_fault;
+                                ((decoded_op == OP_LOAD || decoded_op == OP_SAVE) && !mem_encoding_valid));
 
     // Datapath fault report consumed by the interrupt controller.
     logic fault_bus;
@@ -726,14 +660,13 @@ module processor
     logic fault_privilege;
     logic fault_tripped;
 
-    assign fault_bus = data_bus_fault ||
-                       (decoded_op == OP_LEAP && !leap_is_immediate && cond_pass && leap_overflow) ||
-                       ((decoded_op == OP_PUSH || decoded_op == OP_PULL) && push_pull_bus_fault);
+    assign fault_bus = mem_bus_fault ||
+                       (decoded_op == OP_LEAP && !leap_is_immediate && cond_pass && leap_overflow);
     assign fault_instruction = instruction_fault || (alu_fault && !alu_eva.arithmetic.undefined);
     assign fault_arithmetic = (alu_fault && alu_eva.arithmetic.undefined) ||
                               (decoded_op == OP_FLOATING_DIVISION && fp_divisor_too_small);
     assign fault_stack = ((decoded_op == OP_GROW || decoded_op == OP_FALL) && cond_pass && stack_fault_this) ||
-                         ((decoded_op == OP_PUSH || decoded_op == OP_PULL) && !push_pull_bounds_ok);
+                         mem_stack_fault;
     assign fault_privilege = is_privileged_op(decoded_op) &&
                              mode_t'(special[SPECIAL_MODE]).nonprivileged;
     assign fault_tripped = decoded_op == OP_TRIP && cond_pass &&
@@ -743,7 +676,7 @@ module processor
     word_t exception_next;
     logic [3:0] exception_vector_index;
     logic [4:0] external_source_sel;
-    logic [31:0] external_pending_set;
+    word_t external_pending_set;
     logic external_selected;
 
     /* verilator lint_off UNOPTFLAT */
@@ -773,10 +706,6 @@ module processor
         .external_pending_set  (external_pending_set)
     );
     /* verilator lint_on UNOPTFLAT */
-
-    logic commit_valid;
-    assign commit_valid = (state == S_COMMIT) && !fetch_fault && supported_op && !blu_fault && !alu_fault &&
-                          ((decoded_op != OP_LOAD && decoded_op != OP_SAVE) || memory_encoding_valid);
 
     always_comb begin
         s_read_control  = SCRATCH_CONTROL_NONE;
@@ -826,20 +755,6 @@ module processor
         // Bitwise operands are read whenever the operation is about to commit; only the
         // write is gated by the operation being valid.
         if (state == S_COMMIT && !fetch_fault && supported_op) begin
-            if (decoded_op == OP_LOAD) begin
-                s_read_control  = SCRATCH_CONTROL_FIRST;
-                s_read_index[0] = view.memory.base;
-            end
-            if (decoded_op == OP_SAVE) begin
-                s_read_control  = SCRATCH_CONTROL_BOTH;
-                s_read_index[0] = view.memory.base;
-                s_read_index[1] = view.memory.reg_;
-            end
-            if (decoded_op == OP_SWAP) begin
-                s_read_control  = SCRATCH_CONTROL_BOTH;
-                s_read_index[0] = view.swap.b;
-                s_read_index[1] = view.swap.a;
-            end
             if (is_alu) begin
                 // The old destination, merged with the sized result.
                 s_read_control  = SCRATCH_CONTROL_FIRST;
@@ -857,10 +772,6 @@ module processor
             if (decoded_op == OP_LEAP && !leap_is_immediate) begin
                 s_read_control  = SCRATCH_CONTROL_FIRST;
                 s_read_index[0] = view.leap.dst;
-            end
-            if (state == S_PUSH_PULL_REQUEST && push_pull_is_push) begin
-                s_read_control  = SCRATCH_CONTROL_FIRST;
-                s_read_index[0] = 4'(push_pull_index);
             end
             if (decoded_op == OP_COMPARE) begin
                 s_read_control  = SCRATCH_CONTROL_BOTH;
@@ -881,43 +792,13 @@ module processor
             end
         end
 
-        if (state == S_LOAD_RESPONSE && mem_rsp_valid && mem_rsp_ready && !mem_rsp_fault) begin
-            s_read_control  = SCRATCH_CONTROL_FIRST;
-            s_read_index[0] = view.memory.base;
-            if (view.memory.off == 1'b0) begin
-                s_write_control  = SCRATCH_CONTROL_BOTH;
-                s_write_index[0] = view.memory.base;
-                s_write_data[0]  = s_read_data[0] + address_t'(view.memory.imm);
-                s_write_index[1] = view.memory.reg_;
-                s_write_data[1]  = load_value;
-            end else begin
-                s_write_control  = SCRATCH_CONTROL_FIRST;
-                s_write_index[0] = view.memory.reg_;
-                s_write_data[0]  = load_value;
-            end
-
-        end
-
-        if (state == S_SAVE_RESPONSE && mem_rsp_valid && mem_rsp_ready && !mem_rsp_fault &&
-            view.memory.off == 1'b0) begin
-            s_read_control  = SCRATCH_CONTROL_FIRST;
-            s_read_index[0] = view.memory.base;
-            s_write_control = SCRATCH_CONTROL_FIRST;
-            s_write_index[0] = view.memory.base;
-            s_write_data[0] = s_read_data[0] + address_t'(view.memory.imm);
-        end
-
-        if (state == S_SWAP_WRITE_RESPONSE && mem_rsp_valid && mem_rsp_ready && !mem_rsp_fault) begin
-            s_write_control  = SCRATCH_CONTROL_FIRST;
-            s_write_index[0] = view.swap.a;
-            s_write_data[0]  = swap_read_data_reg;
-        end
-
-        if (state == S_PUSH_PULL_RESPONSE && mem_rsp_valid && mem_rsp_ready && !mem_rsp_fault &&
-            !push_pull_is_push) begin
-            s_write_control  = SCRATCH_CONTROL_FIRST;
-            s_write_index[0] = 4'(push_pull_index);
-            s_write_data[0]  = mem_rsp_data;
+        // Data-memory stage owns scratch reads/writes during launch and S_MEM.
+        if ((state == S_COMMIT && mem_is_op) || (state == S_MEM)) begin
+            s_read_control  = mem_s_read_control;
+            s_read_index    = mem_s_read_index;
+            s_write_control = mem_s_write_control;
+            s_write_index   = mem_s_write_index;
+            s_write_data    = mem_s_write_data;
         end
 
         if (commit_valid) begin
@@ -1111,25 +992,22 @@ module processor
             end
 
             S_COMMIT: begin
-                if (commit_valid && (decoded_op == OP_LOAD || decoded_op == OP_SAVE || decoded_op == OP_SWAP)) begin
-                    // Bus transaction starts; special registers commit on response.
+                if (mem_is_op) begin
+                    // Data-memory transaction starts; special registers commit when u_mem finishes.
                 end else if (commit_valid && decoded_op == OP_BACK && view.back.zero) begin
                     special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_RETURN_ADDRESS];
-                end else if (commit_valid && (decoded_op == OP_PUSH || decoded_op == OP_PULL) &&
-                             push_pull_bounds_ok && (push_pull_count != 0)) begin
-                    // Multi-word transfer; stack pointer and counter commit on the final response.
                 end else if (commit_valid && decoded_op == OP_CALL && cond_pass) begin
-                    special_next[SPECIAL_RETURN_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                    special_next[SPECIAL_RETURN_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + address_t'(WORD_BYTES);
                 end else begin
                     if (!fetch_fault && decoded_valid && supported_op) begin
                         if (decoded_op == OP_LEAP) begin
                             if (leap_is_immediate) begin
                                 if (view.leap_immediate.save)
-                                    special_next[SPECIAL_RETURN_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                                    special_next[SPECIAL_RETURN_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + address_t'(WORD_BYTES);
                                 special_next[SPECIAL_PROGRAM_ADDRESS] = leap_imm_target;
                             end else if (cond_pass) begin
                                 if (view.leap.save)
-                                    special_next[SPECIAL_RETURN_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                                    special_next[SPECIAL_RETURN_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + address_t'(WORD_BYTES);
                                 if (!leap_overflow)
                                     special_next[SPECIAL_PROGRAM_ADDRESS] = leap_target;
                             end
@@ -1140,9 +1018,9 @@ module processor
                         if (decoded_op == OP_GROW || decoded_op == OP_FALL) begin
                             if (cond_pass && !stack_fault_this) begin
                                 if (decoded_op == OP_GROW)
-                                    special_next[SPECIAL_STACK_CURRENT] = special[SPECIAL_STACK_CURRENT] - (32'(view.frame.imm) << 2);
+                                    special_next[SPECIAL_STACK_CURRENT] = special[SPECIAL_STACK_CURRENT] - (address_t'(view.frame.imm) << WORD_BYTES_SHIFT);
                                 else
-                                    special_next[SPECIAL_STACK_CURRENT] = special[SPECIAL_STACK_CURRENT] + (32'(view.frame.imm) << 2);
+                                    special_next[SPECIAL_STACK_CURRENT] = special[SPECIAL_STACK_CURRENT] + (address_t'(view.frame.imm) << WORD_BYTES_SHIFT);
                             end
                         end
                         if (decoded_op == OP_TRIP && cond_pass && !mode_t'(special[SPECIAL_MODE]).nonprivileged) begin
@@ -1162,31 +1040,21 @@ module processor
                                 special[SPECIAL_EXTERNAL_PENDING] & ~(32'd1 << external_source_sel);
                         end
                     end else if (!control_transferred) begin
-                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + address_t'(WORD_BYTES);
                     end
                 end
             end
 
-            S_LOAD_RESPONSE,
-            S_SAVE_RESPONSE,
-            S_SWAP_WRITE_RESPONSE: begin
-                if (mem_rsp_valid && mem_rsp_ready) begin
-                    special_next[SPECIAL_PERFORMANCE_COUNTER] = special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                    special_next[SPECIAL_EXCEPTION]           = exception_next;
-                    special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
-                    if (exception_next == '0) begin
-                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+            S_MEM: begin
+                if (mem_done) begin
+                    if (mem_stack_current_we) begin
+                        special_next[SPECIAL_STACK_CURRENT] = mem_stack_current_wdata;
                     end
-                end
-            end
-
-            S_SWAP_READ_RESPONSE: begin
-                if (mem_rsp_valid && mem_rsp_ready && mem_rsp_fault) begin
                     special_next[SPECIAL_PERFORMANCE_COUNTER] = special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
                     special_next[SPECIAL_EXCEPTION]           = exception_next;
                     special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
                     if (exception_next == '0) begin
-                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
+                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + address_t'(WORD_BYTES);
                     end
                 end
             end
@@ -1198,19 +1066,6 @@ module processor
                     special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
                     if (exception_next == '0) begin
                         special_next[SPECIAL_RETURN_ADDRESS] = mem_rsp_data;
-                    end
-                end
-            end
-
-            S_PUSH_PULL_RESPONSE: begin
-                if (mem_rsp_valid && mem_rsp_ready &&
-                    (next_set_bit(push_pull_mask, int'(push_pull_index)) >= 16)) begin
-                    special_next[SPECIAL_STACK_CURRENT]       = push_pull_end;
-                    special_next[SPECIAL_PERFORMANCE_COUNTER] = special[SPECIAL_PERFORMANCE_COUNTER] + 32'd1;
-                    special_next[SPECIAL_EXCEPTION]           = exception_next;
-                    special_next[SPECIAL_MODE]                = (exception_next != '0) ? MODE_EXCEPTION : special[SPECIAL_MODE];
-                    if (exception_next == '0) begin
-                        special_next[SPECIAL_PROGRAM_ADDRESS] = special[SPECIAL_PROGRAM_ADDRESS] + 32'd4;
                     end
                 end
             end
@@ -1253,17 +1108,8 @@ module processor
             dbg <= '0;
 
             cond_pass   <= 1'b0;
-            push_pull_is_push  <= 1'b0;
-            push_pull_mask     <= '0;
-            push_pull_index    <= '0;
-            push_pull_address  <= '0;
-            push_pull_end      <= '0;
-            push_pull_bus_fault <= 1'b0;
             op_a        <= '0;
             op_b        <= '0;
-            swap_address_reg <= '0;
-            swap_wdata_reg   <= '0;
-            swap_read_data_reg <= '0;
         end else begin
             case (state)
                 S_BOOT: begin
@@ -1318,15 +1164,9 @@ module processor
                 end
 
                 S_COMMIT: begin
-                    if (commit_valid && (decoded_op == OP_LOAD || decoded_op == OP_SAVE || decoded_op == OP_SWAP)) begin
-                        if (decoded_op == OP_SWAP) begin
-                            if (mem_req_ready) begin
-                                swap_address_reg <= swap_address;
-                                swap_wdata_reg  <= s_read_data[1];
-                                state           <= S_SWAP_READ_RESPONSE;
-                            end
-                        end else if (mem_req_ready) begin
-                            state <= decoded_op == OP_LOAD ? S_LOAD_RESPONSE : S_SAVE_RESPONSE;
+                    if (mem_is_op) begin
+                        if (mem_accepted) begin
+                            state <= S_MEM;
                         end
                     end else if (commit_valid && decoded_op == OP_BACK && view.back.zero) begin
                         if (mem_req_ready) begin
@@ -1334,16 +1174,6 @@ module processor
                         end else begin
                             state <= S_COMMIT;
                         end
-                    end else if (commit_valid && (decoded_op == OP_PUSH || decoded_op == OP_PULL) &&
-                                 push_pull_bounds_ok && (push_pull_count != 0)) begin
-                        push_pull_is_push   <= (decoded_op == OP_PUSH);
-                        push_pull_mask      <= view.push_pull.mask;
-                        push_pull_index     <= 5'(first_set_bit(view.push_pull.mask));
-                        push_pull_address   <= (decoded_op == OP_PUSH) ? push_pull_end64[31:0]
-                                                                   : special[SPECIAL_STACK_CURRENT];
-                        push_pull_end       <= push_pull_end64[31:0];
-                        push_pull_bus_fault <= 1'b0;
-                        state               <= S_PUSH_PULL_REQUEST;
                     end else if (commit_valid && decoded_op == OP_CALL && cond_pass) begin
                         if (mem_req_ready) begin
                             state <= S_CALL_RESPONSE;
@@ -1384,55 +1214,8 @@ module processor
                     end
                 end
 
-                S_LOAD_RESPONSE: begin
-                    if (mem_rsp_valid && mem_rsp_ready) begin
-                        if (exception_next != '0) begin
-                            vector_index <= exception_vector_index;
-                            state        <= S_VECTOR_REQUEST;
-                        end else begin
-                            retire <= 1'b1;
-                            state  <= S_FETCH_REQUEST;
-                        end
-                    end
-                end
-
-                S_SAVE_RESPONSE: begin
-                    if (mem_rsp_valid && mem_rsp_ready) begin
-                        if (exception_next != '0) begin
-                            vector_index <= exception_vector_index;
-                            state        <= S_VECTOR_REQUEST;
-                        end else begin
-                            retire <= 1'b1;
-                            state  <= S_FETCH_REQUEST;
-                        end
-                    end
-                end
-
-                S_SWAP_READ_RESPONSE: begin
-                    if (mem_rsp_valid && mem_rsp_ready) begin
-                        if (mem_rsp_fault) begin
-                            if (exception_next != '0) begin
-                                vector_index <= exception_vector_index;
-                                state        <= S_VECTOR_REQUEST;
-                            end else begin
-                                retire <= 1'b1;
-                                state  <= S_FETCH_REQUEST;
-                            end
-                        end else begin
-                            swap_read_data_reg <= mem_rsp_data;
-                            state              <= S_SWAP_WRITE_REQUEST;
-                        end
-                    end
-                end
-
-                S_SWAP_WRITE_REQUEST: begin
-                    if (mem_req_ready) begin
-                        state <= S_SWAP_WRITE_RESPONSE;
-                    end
-                end
-
-                S_SWAP_WRITE_RESPONSE: begin
-                    if (mem_rsp_valid && mem_rsp_ready) begin
+                S_MEM: begin
+                    if (mem_done) begin
                         if (exception_next != '0) begin
                             vector_index <= exception_vector_index;
                             state        <= S_VECTOR_REQUEST;
@@ -1451,33 +1234,6 @@ module processor
                         end else begin
                             retire <= 1'b1;
                             state  <= S_FETCH_REQUEST;
-                        end
-                    end
-                end
-
-                S_PUSH_PULL_REQUEST: begin
-                    if (mem_req_ready) begin
-                        state <= S_PUSH_PULL_RESPONSE;
-                    end
-                end
-
-                S_PUSH_PULL_RESPONSE: begin
-                    if (mem_rsp_valid && mem_rsp_ready) begin
-                        if (mem_rsp_fault) begin
-                            push_pull_bus_fault <= 1'b1;
-                        end
-                        push_pull_address <= push_pull_address + 32'd4;
-                        push_pull_index   <= 5'(next_set_bit(push_pull_mask, int'(push_pull_index)));
-                        if (next_set_bit(push_pull_mask, int'(push_pull_index)) >= 16) begin
-                            if (exception_next != '0) begin
-                                vector_index <= exception_vector_index;
-                                state        <= S_VECTOR_REQUEST;
-                            end else begin
-                                retire <= 1'b1;
-                                state  <= S_FETCH_REQUEST;
-                            end
-                        end else begin
-                            state <= S_PUSH_PULL_REQUEST;
                         end
                     end
                 end

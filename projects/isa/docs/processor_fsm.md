@@ -4,10 +4,8 @@ Mermaid view of the serialized processor FSM in `rtl/processor.sv`. Update this 
 
 ```mermaid
 stateDiagram-v2
-    [*] --> S_BOOT_REQUEST : reset
-    S_BOOT_REQUEST --> S_BOOT_RESPONSE : mem_req_ready
-    S_BOOT_RESPONSE --> S_BOOT_REQUEST : boot_index != BOOT_RESET_HANDLER
-    S_BOOT_RESPONSE --> S_FETCH_REQUEST : boot_index == BOOT_RESET_HANDLER
+    [*] --> S_BOOT : reset
+    S_BOOT --> S_FETCH_REQUEST : boot_done (u_boot finished 5 vector-table reads)
 
     S_FETCH_REQUEST --> S_FETCH_RESPONSE : mem_req_ready
     S_FETCH_RESPONSE --> S_DECODE : mem_rsp_valid && mem_rsp_ready
@@ -57,7 +55,7 @@ stateDiagram-v2
 
 Notes:
 
-- Reset boots from the vector table through `S_BOOT_REQUEST`/`S_BOOT_RESPONSE`.
+- Reset boots from the vector table through `S_BOOT` (`u_boot` in `rtl/boot.sv`).
 - `S_COMMIT` issues bus requests for `load`, `save`, and `swap`; other instructions retire in the same edge.
 - `swap` performs read then write; `Sa` commits only on a successful write response.
 - `S_VECTOR_*` services exception handler fetches.

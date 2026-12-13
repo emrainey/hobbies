@@ -1,9 +1,10 @@
 // Processor top: reset/vector-table boot, register-file and integer ALU
 // instructions, bitwise operations, and variable-latency LOAD.
 //
-// Fetch, decode (operand read) and commit are separate states. Scratch and
-// evaluation state live in the register_file/evaluation_file submodules
-// (`regfile.sv`), and special registers live in `csr.sv`.
+// Fetch, decode (operand read) and commit are separate states. Reset boot lives
+// in `boot.sv`, scratch and evaluation state live in the
+// register_file/evaluation_file submodules (`regfile.sv`), and special
+// registers live in `csr.sv`.
 //
 // Fetch, decode and commit are serialized. Bus requests use a decoupled
 // request/response handshake: request fields remain stable until accepted, and the
@@ -93,8 +94,7 @@ module processor
     // Vector-table word offsets (BOOT_*) come from the isa package.
 
     typedef enum logic [4:0] {
-        S_BOOT_REQUEST,
-        S_BOOT_RESPONSE,
+        S_BOOT,
         S_FETCH_REQUEST,
         S_FETCH_RESPONSE,
         S_DECODE,
@@ -121,10 +121,31 @@ module processor
     logic [31:0] push_pull_address;
     logic [31:0] push_pull_end;
     logic       push_pull_bus_fault;
-    logic [2:0] boot_index;
     logic [3:0] vector_index;
 
-    assign booted = (state != S_BOOT_REQUEST) && (state != S_BOOT_RESPONSE);
+    // Reset vector-table boot controller (owns the 5-word boot sequence).
+    logic                     boot_req_valid;
+    address_t                 boot_mem_addr;
+    logic                     boot_rsp_ready;
+    logic [SPECIAL_COUNT-1:0] boot_csr_we;
+    word_t                    boot_csr_wdata;
+    logic                     boot_done;
+
+    boot u_boot (
+        .clk          (clk),
+        .reset        (reset),
+        .mem_req_valid(boot_req_valid),
+        .mem_req_ready(mem_req_ready),
+        .mem_addr     (boot_mem_addr),
+        .mem_rsp_valid(mem_rsp_valid),
+        .mem_rsp_ready(boot_rsp_ready),
+        .mem_rsp_data (mem_rsp_data),
+        .mem_rsp_fault(mem_rsp_fault),
+        .csr_we       (boot_csr_we),
+        .csr_wdata    (boot_csr_wdata),
+        .done         (boot_done),
+        .booted       (booted)
+    );
 
     // The instruction latched after a fetch response, and whether that response faulted.
     // A failed fetch is replayed as a noop, matching the Cycle() fetch fallback
@@ -241,7 +262,7 @@ module processor
         swap_address = s_read_data[0];
     end
     always_comb begin
-        mem_req_valid = !reset && ( (state == S_BOOT_REQUEST) || (state == S_FETCH_REQUEST) ||
+        mem_req_valid = !reset && ( ((state == S_BOOT) && boot_req_valid) || (state == S_FETCH_REQUEST) ||
                                     (state == S_VECTOR_REQUEST) ||
                                     (state == S_COMMIT && commit_valid &&
                                      (decoded_op == OP_LOAD || decoded_op == OP_SAVE || decoded_op == OP_SWAP ||
@@ -249,7 +270,7 @@ module processor
                                     (state == S_SWAP_WRITE_REQUEST) ||
                                     (state == S_PUSH_PULL_REQUEST) ||
                                     (state == S_COMMIT && commit_valid && decoded_op == OP_CALL && cond_pass) );
-        mem_rsp_ready = !reset && ((state == S_BOOT_RESPONSE) || (state == S_FETCH_RESPONSE) ||
+        mem_rsp_ready = !reset && ( ((state == S_BOOT) && boot_rsp_ready) || (state == S_FETCH_RESPONSE) ||
                                    (state == S_VECTOR_RESPONSE) || state == S_LOAD_RESPONSE ||
                                    state == S_SAVE_RESPONSE || state == S_SWAP_READ_RESPONSE ||
                                    state == S_SWAP_WRITE_RESPONSE || state == S_BACK_RESPONSE ||
@@ -290,8 +311,8 @@ module processor
             end
         end
 
-        if (state == S_BOOT_REQUEST) begin
-            mem_addr = DEFAULT_VECTOR_TABLE_ADDRESS + (address_t'(boot_index) << 2);
+        if (state == S_BOOT) begin
+            mem_addr = boot_mem_addr;
         end else if (state == S_FETCH_REQUEST) begin
             mem_addr = special[SPECIAL_PROGRAM_ADDRESS];
         end else if (state == S_VECTOR_REQUEST) begin
@@ -1081,29 +1102,11 @@ module processor
         special_next[SPECIAL_EXTERNAL_PENDING] = special[SPECIAL_EXTERNAL_PENDING] | external_pending_set;
 
         case (state)
-            S_BOOT_RESPONSE: begin
-                if (mem_rsp_valid && mem_rsp_ready && !mem_rsp_fault) begin
-                    // A faulting read leaves the field at its reset value, mirroring Reset().
-                    case (boot_index)
-                        BOOT_STACK_INITIAL: begin
-                            special_next[SPECIAL_STACK_LIMIT]   = mem_rsp_data;
-                            special_next[SPECIAL_STACK_CURRENT] = mem_rsp_data;
-                        end
-                        BOOT_STACK_BOUNDARY: begin
-                            special_next[SPECIAL_STACK_BASE] = mem_rsp_data;
-                        end
-                        BOOT_EXC_STACK_INITIAL: begin
-                            special_next[SPECIAL_EXCEPTION_STACK_LIMIT]   = mem_rsp_data;
-                            special_next[SPECIAL_EXCEPTION_STACK_CURRENT] = mem_rsp_data;
-                        end
-                        BOOT_EXC_STACK_BOUNDARY: begin
-                            special_next[SPECIAL_EXCEPTION_STACK_BASE] = mem_rsp_data;
-                        end
-                        default: begin
-                            special_next[SPECIAL_PROGRAM_ADDRESS] = mem_rsp_data;
-                            special_next[SPECIAL_RETURN_ADDRESS]  = mem_rsp_data;
-                        end
-                    endcase
+            S_BOOT: begin
+                for (int i = 0; i < SPECIAL_COUNT; i++) begin
+                    if (boot_csr_we[i]) begin
+                        special_next[i] = boot_csr_wdata;
+                    end
                 end
             end
 
@@ -1240,8 +1243,7 @@ module processor
         unsupported <= 1'b0;
 
         if (reset) begin
-            state       <= S_BOOT_REQUEST;
-            boot_index  <= '0;
+            state       <= S_BOOT;
             halted      <= 1'b0;
             instruction <= ERASED_WORD;
             fetch_fault <= 1'b0;
@@ -1264,21 +1266,9 @@ module processor
             swap_read_data_reg <= '0;
         end else begin
             case (state)
-                S_BOOT_REQUEST: begin
-                    if (mem_req_ready) begin
-                        state <= S_BOOT_RESPONSE;
-                    end
-                end
-
-                S_BOOT_RESPONSE: begin
-                    if (mem_rsp_valid && mem_rsp_ready) begin
-                        if (boot_index == BOOT_RESET_HANDLER) begin
-                            boot_index <= '0;
-                            state      <= S_FETCH_REQUEST;
-                        end else begin
-                            boot_index <= boot_index + 1'b1;
-                            state      <= S_BOOT_REQUEST;
-                        end
+                S_BOOT: begin
+                    if (boot_done) begin
+                        state <= S_FETCH_REQUEST;
                     end
                 end
 

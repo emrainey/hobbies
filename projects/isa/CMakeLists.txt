@@ -77,6 +77,16 @@ verilate(isa_rtl_alu_sim
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/alu.sv
 )
 
+add_library(isa_rtl_boot_sim)
+
+verilate(isa_rtl_boot_sim
+    PREFIX Vboot
+    TOP_MODULE boot
+    SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/isa.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/boot.sv
+)
+
 add_library(isa_rtl_csr_sim)
 
 verilate(isa_rtl_csr_sim
@@ -109,6 +119,7 @@ verilate(isa_rtl_processor_sim
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/bitwise.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/decoder.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/regfile.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/boot.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/csr.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_common.sv
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_unary.sv
@@ -248,6 +259,10 @@ if (BUILD_UNIT_TESTS AND Threads_FOUND AND GTest_FOUND)
         add_executable(gtest_isa_rtl_processor ${CMAKE_CURRENT_SOURCE_DIR}/test/gtest_rtl_processor.cpp)
         target_link_libraries(gtest_isa_rtl_processor PRIVATE isa_rtl_processor_sim hobbies-isa GTest::gtest GTest::gtest_main Threads::Threads)
         add_test(NAME gtest_isa_rtl_processor COMMAND gtest_isa_rtl_processor)
+
+        add_executable(gtest_isa_rtl_boot ${CMAKE_CURRENT_SOURCE_DIR}/test/gtest_rtl_boot.cpp)
+        target_link_libraries(gtest_isa_rtl_boot PRIVATE isa_rtl_boot_sim hobbies-isa GTest::gtest GTest::gtest_main Threads::Threads)
+        add_test(NAME gtest_isa_rtl_boot COMMAND gtest_isa_rtl_boot)
 
         add_executable(gtest_isa_rtl_csr ${CMAKE_CURRENT_SOURCE_DIR}/test/gtest_rtl_csr.cpp)
         target_link_libraries(gtest_isa_rtl_csr PRIVATE isa_rtl_csr_sim hobbies-isa GTest::gtest GTest::gtest_main Threads::Threads)

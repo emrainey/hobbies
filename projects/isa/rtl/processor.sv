@@ -411,6 +411,9 @@ module processor
         .value(special)
     );
 
+    mode_t current_mode;
+    assign current_mode = mode_t'(special[SPECIAL_MODE]);
+
     // Bitwise operations: the one-source forms (bitwise1) carry a shift or bit index,
     // the two-source forms (binary) read a second scratch register.
     logic is_bitwise2, is_bitwise1;
@@ -668,9 +671,9 @@ module processor
     assign fault_stack = ((decoded_op == OP_GROW || decoded_op == OP_FALL) && cond_pass && stack_fault_this) ||
                          mem_stack_fault;
     assign fault_privilege = is_privileged_op(decoded_op) &&
-                             mode_t'(special[SPECIAL_MODE]).nonprivileged;
+                             current_mode.nonprivileged;
     assign fault_tripped = decoded_op == OP_TRIP && cond_pass &&
-                           !mode_t'(special[SPECIAL_MODE]).nonprivileged;
+                           !current_mode.nonprivileged;
 
     // The exception state after this commit; any set bit redirects through the table.
     word_t exception_next;
@@ -686,7 +689,7 @@ module processor
         .consume               (state == S_DECODE),
         .exception             (special[SPECIAL_EXCEPTION]),
         .exception_mask        (special[SPECIAL_EXCEPTION_MASK]),
-        .mode                  (mode_t'(special[SPECIAL_MODE])),
+        .mode                  (current_mode),
         .external_pending      (special[SPECIAL_EXTERNAL_PENDING]),
         .external_mask         (special[SPECIAL_EXTERNAL_MASK]),
         .bus_fault             (fault_bus),
@@ -1023,7 +1026,7 @@ module processor
                                     special_next[SPECIAL_STACK_CURRENT] = special[SPECIAL_STACK_CURRENT] + (address_t'(view.frame.imm) << WORD_BYTES_SHIFT);
                             end
                         end
-                        if (decoded_op == OP_TRIP && cond_pass && !mode_t'(special[SPECIAL_MODE]).nonprivileged) begin
+                        if (decoded_op == OP_TRIP && cond_pass && !current_mode.nonprivileged) begin
                             special_next[SPECIAL_NUMERAL] = (special[SPECIAL_NUMERAL] & 32'h0000FFFF) |
                                                             (32'(view.trip.imm) << 16);
                         end
@@ -1189,7 +1192,7 @@ module processor
                             // Undefined opcode: an instruction fault, handled below.
                         end else if (supported_op) begin
                             // Register and CSR writes are driven combinationally into their submodules.
-                            if (decoded_op == OP_HALT && !mode_t'(special[SPECIAL_MODE]).nonprivileged) begin
+                            if (decoded_op == OP_HALT && !current_mode.nonprivileged) begin
                                 halted <= 1'b1;
                                 state  <= S_HALTED;
                             end

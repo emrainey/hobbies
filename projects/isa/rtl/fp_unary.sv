@@ -52,7 +52,7 @@ module fp_convert (
             out = real_to_binary32(signed'(in));
         end else begin
             r = binary32_to_real(in);
-            if (r != r) out = 32'd0; // NaN -> 0
+            if (fp_is_nan(in)) out = 32'd0; // NaN -> 0
             else if (r >= 2147483648.0) out = 32'h7fffffff;
             else if (r <= -2147483648.0) out = 32'h80000000;
             else out = 32'(signed'($rtoi(r)));

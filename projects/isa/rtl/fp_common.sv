@@ -37,6 +37,10 @@ package fp_pkg;
         return x[22:0];
     endfunction
 
+    function automatic logic        fp_is_nan(input logic [31:0] x);
+        return (fp_exponent(x) == 8'hff) && (fp_mantissa(x) != 23'd0);
+    endfunction
+
     function automatic real binary32_to_real(input logic [31:0] b);
         logic sign;
         int   expv;
@@ -68,14 +72,14 @@ package fp_pkg;
         longint unsigned m;
         longint unsigned rem;
         int shift;
-        if (r != r) return FP_NAN;
         dbits = $realtobits(r);
         sign = dbits[63];
-        if (r == 0.0) return {sign, 31'b0};
-        dbits = $realtobits(sign ? -r : r);
         dexp = dbits[62:52];
         dmant = dbits[51:0];
-        if (dexp == 2047) return {sign, 8'hff, 23'b0};
+        if (dexp == 2047) begin
+            if (dmant != 52'd0) return FP_NAN;
+            return {sign, 8'hff, 23'b0};
+        end
         if (dexp == 0) return {sign, 31'b0};
         fexp = dexp - 1023 + 127;
         if (fexp >= 255) return {sign, 8'hff, 23'b0};

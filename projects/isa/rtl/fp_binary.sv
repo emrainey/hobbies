@@ -23,7 +23,7 @@ module fp_add (
         rbits = real_to_binary32(rexact); // narrow: real (double) -> binary32
 
         // NaN: propagate NaN, no flags.
-        if (ra != ra || rb != rb) begin
+        if (fp_is_nan(a) || fp_is_nan(b) || fp_is_nan(rbits)) begin
             result = FP_NAN;
             inexact = 1'b0;
             rounded = 1'b0;
@@ -69,7 +69,7 @@ module fp_mul (
         rbits = real_to_binary32(rexact); // narrow: real (double) -> binary32
 
         // NaN: propagate NaN, no flags.
-        if (ra != ra || rb != rb) begin
+        if (fp_is_nan(a) || fp_is_nan(b) || fp_is_nan(rbits)) begin
             result = FP_NAN;
             inexact = 1'b0;
             rounded = 1'b0;
@@ -113,7 +113,7 @@ module fp_sub (
         rbits = real_to_binary32(rexact); // narrow: real (double) -> binary32
 
         // NaN: propagate NaN, no flags.
-        if (ra != ra || rb != rb) begin
+        if (fp_is_nan(a) || fp_is_nan(b) || fp_is_nan(rbits)) begin
             result = FP_NAN;
             inexact = 1'b0;
             rounded = 1'b0;
@@ -163,7 +163,7 @@ module fp_div (
         rbits = real_to_binary32(rexact); // narrow: real (double) -> binary32
 
         // NaN: propagate NaN, no flags.
-        if (ra != ra || rb != rb) begin
+        if (fp_is_nan(a) || fp_is_nan(b) || fp_is_nan(rbits)) begin
             result = FP_NAN;
             inexact = 1'b0;
             rounded = 1'b0;

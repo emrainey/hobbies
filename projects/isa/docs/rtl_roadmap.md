@@ -298,6 +298,10 @@ target_link_libraries(gtest_isa_rtl_processor
 
 ## Tooling follow-ups
 
+Wired in:
+
+- **Interactive RTL schematic (`ossschem`):** `tools/build_schematic.py`, the opt-in CMake target `isa_rtl_schematic`, and `.github/workflows/rtl-schematic.yaml` (GitHub Pages) generate a standalone `index.html` for `processor` and its S2 submodules using Verilator 5.046+ (`--json-only`).
+
 Open-source RTL tooling to add later (not yet wired into CMake):
 
 - **Verible lint/format:** add a `verible-verilog-lint` target for `rtl/*.sv` and run it in CI.

@@ -117,26 +117,29 @@ verilate(isa_rtl_interrupt_controller_sim
         ${CMAKE_CURRENT_SOURCE_DIR}/rtl/interrupt_controller.sv
 )
 
+set(ISA_RTL_PROCESSOR_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/isa.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/extend.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/alu.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/bitwise.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/decoder.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/regfile.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/boot.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/csr.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/mem_stage.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_common.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_unary.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_binary.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/interrupt_controller.sv
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtl/processor.sv
+)
+
 add_library(isa_rtl_processor_sim)
 
 verilate(isa_rtl_processor_sim
     PREFIX Vprocessor
     TOP_MODULE processor
-    SOURCES
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/isa.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/extend.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/alu.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/bitwise.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/decoder.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/regfile.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/boot.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/csr.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/mem_stage.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_common.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_unary.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/fp_binary.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/interrupt_controller.sv
-        ${CMAKE_CURRENT_SOURCE_DIR}/rtl/processor.sv
+    SOURCES ${ISA_RTL_PROCESSOR_SOURCES}
 )
 endif()
 
@@ -298,6 +301,21 @@ endif()
 if (Python3_FOUND AND ISA_JINJA2_RESULT EQUAL 0)
     add_test(NAME isa_generated_sources_are_current
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_isa.py --check)
+endif()
+
+# === RTL Schematic (ossschem) ===
+# Opt-in target (not part of ALL) that builds a standalone interactive browser webpage
+# for the processor RTL hierarchy using Verilator 5.046+ (--json-only) and ossschem.
+if (BUILD_VERILOG AND Python3_FOUND)
+    add_custom_target(isa_rtl_schematic
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/build_schematic.py
+            --top processor
+            --out-dir ${CMAKE_CURRENT_BINARY_DIR}/schematic
+            --cache-dir ${CMAKE_BINARY_DIR}/.ossschem
+            ${ISA_RTL_PROCESSOR_SOURCES}
+        COMMENT "Generating interactive ossschem RTL schematic webpage for processor"
+        VERBATIM
+    )
 endif()
 
 # === Doxygen ===
